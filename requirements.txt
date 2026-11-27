@@ -1,0 +1,7 @@
+# Unreal Project Brain — Python 3.12
+# GUI (Part 1) needs PySide6. MCP server (Part 2) needs fastmcp.
+# Install:  python -m pip install -r requirements.txt
+PySide6==6.8.2
+fastmcp==4.2.5
+# PyInstaller is only needed to build the Windows .exe files:
+PyInstaller==6.11.1

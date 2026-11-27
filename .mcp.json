@@ -1,0 +1,17 @@
+{
+    "mcpServers": {
+        "project-brain": {
+            "args": [
+                "--db",
+                "C:/MyGame/UnrealProjectBrain.db",
+                "--transport",
+                "stdio"
+            ],
+            "command": "UnrealProjectBrain-MCP.exe"
+        },
+        "unreal": {
+            "args": [],
+            "command": "unreal-mcp-server"
+        }
+    }
+}

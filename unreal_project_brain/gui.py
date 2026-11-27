@@ -1,0 +1,830 @@
+"""GUI app for Unreal Project Brain — dark, visual, simple.
+
+One workspace, three views of the same SQLite data:
+Mind Map / Node Graph (canvas) and Board (Kanban).
+No AI, no LLM, no Unreal connection in this app.
+
+Security fixes (v2):
+- H3: _open_db validates the new file BEFORE closing the old DB.
+- H4: auto-backup snapshot before delete node / New Project; New Project
+  keeps snapshots; node deletion can be undone (Ctrl+Z, in-memory).
+- H5: exports confirm overwrite, catch OSError, check pix.save().
+- H6: .uproject auto-import runs in a QThread worker with status-bar
+  progress instead of blocking the GUI; malformed .uproject warnings
+  are shown in the status bar (M11).
+- M5: inspector QTextEdits autosave on textChanged with a 500 ms debounce.
+- M8: board drops resolve the dragged card from the drag source, so
+  dropping on an empty column moves the dragged card.
+- M9: logging + sqlite3.Error caught at the DB boundary in GUI slots.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import QAction, QDropEvent, QKeySequence
+from PySide6.QtWidgets import (
+    QApplication, QComboBox, QDockWidget, QFileDialog, QGraphicsView,
+    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMainWindow, QMenu, QMessageBox, QPushButton, QSplitter,
+    QStackedWidget, QTextEdit, QToolBar, QTreeWidget, QTreeWidgetItem,
+    QVBoxLayout, QWidget,
+)
+
+from .canvas import GraphScene
+from .db import ProjectDB, seed_mainmenu, validate_db_file
+from .logging_setup import get_logger
+from .minimap import MinimapWidget
+from .models import NODE_COLORS, NODE_TYPES, RELATIONS, STATUSES, Edge, Node, now_iso
+from .theme import apply_theme
+
+logger = get_logger("gui")
+
+TEMPLATES = {
+    "Map": ("Content/Maps/NewMap", "To Build"),
+    "Blueprint": ("Content/Blueprints/BP_New", "To Build"),
+    "Widget": ("Content/Blueprints/UI/WBP_New", "To Build"),
+    "GameMode": ("Content/Blueprints/System/BP_NewGameMode", "To Build"),
+    "Character": ("Content/Blueprints/Player/BP_NewCharacter", "To Build"),
+    "System": ("Content/Blueprints/System/NewSystem", "Idea"),
+}
+
+
+class AutoImportWorker(QObject):
+    """Runs db.auto_import_from_unreal off the GUI thread (H6).
+
+    Owns its own ProjectDB connection (created in the worker thread) so
+    the GUI thread's connection is never touched from another thread.
+    Signals: progress(done, total, name), finished(result dict), error(str).
+    """
+
+    progress = Signal(int, int, str)
+    finished = Signal(dict)
+    error = Signal(str)
+
+    def __init__(self, db_path, uproject_path):
+        super().__init__()
+        self.db_path = db_path
+        self.uproject_path = uproject_path
+
+    @Slot()
+    def run(self):
+        db = None
+        try:
+            db = ProjectDB(self.db_path)
+            result = db.auto_import_from_unreal(
+                self.uproject_path,
+                progress_cb=lambda done, total, name: self.progress.emit(done, total, name))
+            self.finished.emit(result)
+        except Exception as exc:  # noqa: BLE001 - surfaced to the GUI as a message
+            logger.exception("Auto-import failed")
+            self.error.emit(str(exc))
+        finally:
+            if db is not None:
+                db.close()
+
+
+class BoardList(QListWidget):
+    """One Kanban column. Dropping a card here moves that node to this status."""
+
+    # BoardList that most recently started a drag (set in startDrag).
+    # Fallback when a drop event arrives without a source (some platforms /
+    # offscreen), so the dragged card can still be resolved.
+    _last_drag_source: "BoardList | None" = None
+
+    def __init__(self, status, on_moved):
+        super().__init__()
+        self.status = status
+        self._on_moved = on_moved
+        self._dragged_id: str | None = None
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QListWidget.DragDrop)
+        self.setDefaultDropAction(Qt.MoveAction)
+
+    def startDrag(self, supportedActions):
+        # M8: remember WHICH card started the drag now — by drop time the
+        # target list's currentItem() is the wrong item (or None on an
+        # empty column), so it cannot be used to identify the dragged card.
+        item = self.currentItem()
+        self._dragged_id = item.data(Qt.UserRole) if item else None
+        BoardList._last_drag_source = self
+        super().startDrag(supportedActions)
+
+    def dropEvent(self, event):
+        # M8: resolve the dragged node from the drag source, not from
+        # this (target) list's currentItem(). Dropping on an empty column
+        # must still move the dragged card.
+        node_id = None
+        src = None
+        try:
+            src = event.source()
+        except Exception:
+            src = None
+        if not isinstance(src, BoardList):
+            src = BoardList._last_drag_source
+        if isinstance(src, BoardList):
+            node_id = src._dragged_id
+            if node_id is None:
+                src_item = src.currentItem()
+                node_id = src_item.data(Qt.UserRole) if src_item else None
+        if isinstance(event, QDropEvent):
+            super().dropEvent(event)
+        if isinstance(src, BoardList):
+            src._dragged_id = None
+            if src is BoardList._last_drag_source:
+                BoardList._last_drag_source = None
+        if node_id:
+            self._on_moved(node_id, self.status)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, db_path=None):
+        super().__init__()
+        self.db = ProjectDB(db_path)
+        if not self.db.list_nodes():
+            seed_mainmenu(self.db)
+        self.setWindowTitle("Unreal Project Brain")
+        self.resize(1280, 800)
+        self.selected_id: str | None = None
+        self._building_inspector = False
+        self._last_deleted = None  # (node dict, [edge dicts]) for Undo Delete (H4)
+        self._import_thread: QThread | None = None
+        self._import_worker: AutoImportWorker | None = None
+        self._setup_ui()
+        self.refresh_all()
+
+    # -- DB boundary guard (M9) ----------------------------------------------
+    @contextmanager
+    def _db_guard(self, action="Database operation"):
+        try:
+            yield
+        except sqlite3.Error as exc:
+            logger.error("%s failed: %s", action, exc, exc_info=True)
+            QMessageBox.critical(self, "Database error", f"{action} failed: {exc}")
+        except (ValueError, FileNotFoundError) as exc:
+            logger.error("%s failed: %s", action, exc)
+            QMessageBox.warning(self, "Invalid data", str(exc))
+
+    # -- UI construction ------------------------------------------------------
+    def _setup_ui(self):
+        # Top toolbar: view switcher + search + zoom
+        toolbar = QToolBar("Views")
+        self.addToolBar(toolbar)
+        self.view_buttons = {}
+        for label, mode in (("Mind Map", "mindmap"), ("Node Graph", "graph"), ("Board", "board")):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _c, m=mode: self.set_view(m))
+            toolbar.addWidget(btn)
+            self.view_buttons[mode] = btn
+        toolbar.addSeparator()
+        self.search_box = QLineEdit()
+        self.search_box.setPlaceholderText("Search  (Ctrl+F)")
+        self.search_box.setMaximumWidth(220)
+        self.search_box.returnPressed.connect(self._search)
+        toolbar.addWidget(self.search_box)
+        toolbar.addSeparator()
+        for label, fn in (("Zoom -", lambda: self._zoom(0.8)), ("Zoom +", lambda: self._zoom(1.25)),
+                          ("Fit", self._fit_view)):
+            btn = QPushButton(label)
+            btn.clicked.connect(fn)
+            toolbar.addWidget(btn)
+
+        # Centre: canvas + board in a stacked widget
+        self.scene = GraphScene(self.db)
+        self.scene.on_node_selected = self._on_canvas_selected
+        self.scene.on_empty_double_click = self._on_empty_double_click
+        self.scene.on_node_moved_db = self._on_node_moved
+        self.view = QGraphicsView(self.scene)
+        self.view.setDragMode(QGraphicsView.RubberBandDrag)
+        self.view.setRenderHint(self.view.renderHints())
+
+        # Minimap overlay: bottom-right of the canvas, live overview.
+        self.minimap = MinimapWidget(self.view, self.scene)
+        self.scene.on_scene_changed = self.minimap.update
+        self.view.horizontalScrollBar().valueChanged.connect(self.minimap.update)
+        self.view.verticalScrollBar().valueChanged.connect(self.minimap.update)
+        canvas_container = QWidget()
+        canvas_layout = QGridLayout(canvas_container)
+        canvas_layout.setContentsMargins(0, 0, 0, 0)
+        canvas_layout.addWidget(self.view, 0, 0)
+        canvas_layout.addWidget(self.minimap, 0, 0, Qt.AlignBottom | Qt.AlignRight)
+        self.canvas_container = canvas_container
+
+        self.board_widget = QWidget()
+        board_layout = QHBoxLayout(self.board_widget)
+        self.board_lists: dict[str, BoardList] = {}
+        for status in STATUSES:
+            col = QVBoxLayout()
+            col.addWidget(QLabel(f"<b>{status}</b>"))
+            lst = BoardList(status, self._on_card_moved)
+            lst.itemClicked.connect(lambda it: self.select_node(it.data(Qt.UserRole)))
+            col.addWidget(lst)
+            self.board_lists[status] = lst
+            wrapper = QWidget()
+            wrapper.setLayout(col)
+            board_layout.addWidget(wrapper)
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.canvas_container)  # 0 = canvas + minimap overlay
+        self.stack.addWidget(self.board_widget)  # 1 = board
+        self.setCentralWidget(self.stack)
+
+        # Left dock: folder tree + templates + validation
+        left = QDockWidget("Project", self)
+        left_w = QWidget()
+        left_l = QVBoxLayout(left_w)
+        left_l.addWidget(QLabel("<b>Folder structure</b>"))
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.itemClicked.connect(self._on_tree_clicked)
+        left_l.addWidget(self.tree)
+        left_l.addWidget(QLabel("<b>Add node (1 click = create)</b>"))
+        tpl_row = QHBoxLayout()
+        for t in ("Map", "Blueprint", "Widget", "GameMode", "Character", "System"):
+            b = QPushButton(t)
+            b.clicked.connect(lambda _c, typ=t: self.create_node_from_template(typ))
+            tpl_row.addWidget(b)
+        left_l.addLayout(tpl_row)
+        left_l.addWidget(QLabel("<b>Validation</b>"))
+        self.validation_list = QListWidget()
+        left_l.addWidget(self.validation_list)
+        left.setWidget(left_w)
+        self.addDockWidget(Qt.LeftDockWidgetArea, left)
+
+        # Right dock: inspector (hidden until a node is selected)
+        self.inspector_dock = QDockWidget("Inspector", self)
+        insp = QWidget()
+        l = QVBoxLayout(insp)
+        self.f_name = QLineEdit()
+        self.f_path = QLineEdit()
+        self.f_type = QComboBox()
+        self.f_type.addItems(NODE_TYPES)
+        self.f_status = QComboBox()
+        self.f_status.addItems(STATUSES)
+        self.f_tags = QLineEdit()
+        self.f_purpose = QTextEdit()
+        self.f_purpose.setMaximumHeight(70)
+        self.f_notes = QTextEdit()
+        self.f_notes.setMaximumHeight(70)
+        self.f_extra = QTextEdit()
+        self.f_extra.setMaximumHeight(90)
+        self.f_extra.setPlaceholderText('Extra JSON, e.g. {"GameMode": "BP_MainMenuGameMode"}')
+        for label, w in (("Name", self.f_name), ("Path", self.f_path),
+                         ("Type", self.f_type), ("Status", self.f_status),
+                         ("Tags (comma separated)", self.f_tags),
+                         ("Purpose", self.f_purpose), ("Notes", self.f_notes),
+                         ("Extra (JSON)", self.f_extra)):
+            l.addWidget(QLabel(label))
+            l.addWidget(w)
+        self.connect_target = QComboBox()
+        l.addWidget(QLabel("Connect to"))
+        l.addWidget(self.connect_target)
+        self.connect_rel = QComboBox()
+        self.connect_rel.addItems(RELATIONS)
+        l.addWidget(self.connect_rel)
+        connect_btn = QPushButton("Connect (selected → target)")
+        connect_btn.clicked.connect(self._connect_from_inspector)
+        l.addWidget(connect_btn)
+        hint = QLabel("Tip: drag from a node's purple port (right edge) onto another node to connect them, or click Connect, then click a node on the canvas.")
+        hint.setWordWrap(True)
+        hint.setObjectName("muted")
+        l.addWidget(hint)
+        # M5: inspector autosaves (debounced, see _schedule_inspector_save),
+        # so this button is just "save right now".
+        save_btn = QPushButton("Save now")
+        save_btn.setToolTip("Changes autosave as you type (500 ms after you stop typing).")
+        save_btn.clicked.connect(self._save_inspector)
+        l.addWidget(save_btn)
+        del_btn = QPushButton("Delete node")
+        del_btn.clicked.connect(self._delete_selected)
+        l.addWidget(del_btn)
+        l.addStretch(1)
+        self.inspector_dock.setWidget(insp)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.inspector_dock)
+        self.inspector_dock.hide()
+        for w in (self.f_name, self.f_path, self.f_tags, self.f_purpose, self.f_notes, self.f_extra):
+            w.editingFinished.connect(self._save_inspector) if hasattr(w, "editingFinished") else None
+        self.f_type.currentTextChanged.connect(self._save_inspector)
+        self.f_status.currentTextChanged.connect(self._save_inspector)
+        # M5: QTextEdit has no editingFinished — autosave on textChanged
+        # with a 500 ms debounce so typing does not write on every keystroke.
+        self._inspector_timer = QTimer(self)
+        self._inspector_timer.setSingleShot(True)
+        self._inspector_timer.setInterval(500)
+        self._inspector_timer.timeout.connect(self._save_inspector)
+        for w in (self.f_purpose, self.f_notes, self.f_extra):
+            w.textChanged.connect(self._schedule_inspector_save)
+
+        # Menu
+        menu = self.menuBar()
+        file_menu = menu.addMenu("File")
+        self._undo_action = QAction("Undo Delete", self)
+        self._undo_action.setShortcut(QKeySequence.Undo)
+        self._undo_action.triggered.connect(self._undo_delete)
+        self._undo_action.setEnabled(False)
+        self.addAction(self._undo_action)
+        for label, fn in (
+            ("New Project (clear DB)", self._new_project),
+            ("Open DB…", self._open_db),
+            ("Save Snapshot…", self._save_snapshot),
+            ("Restore Snapshot…", self._restore_snapshot),
+            ("Import from Unreal (.uproject)…", self._import_unreal),
+            ("Export JSON…", self._export_json),
+            ("Export Markdown…", self._export_markdown),
+            ("Export PNG of canvas…", self._export_png),
+            ("Seed MainMenu example", self._seed),
+        ):
+            act = QAction(label, self)
+            act.triggered.connect(fn)
+            file_menu.addAction(act)
+        file_menu.addSeparator()
+        file_menu.addAction(self._undo_action)
+        search_act = QAction("Find (Ctrl+F)", self)
+        search_act.setShortcut(QKeySequence.Find)
+        search_act.triggered.connect(lambda: self.search_box.setFocus())
+        self.addAction(search_act)
+        self.statusBar().showMessage("Ready — double-click empty canvas to add a node.")
+
+    # -- views ------------------------------------------------------------------
+    def set_view(self, mode):
+        for m, btn in self.view_buttons.items():
+            btn.setChecked(m == mode)
+        if mode == "board":
+            self.stack.setCurrentIndex(1)
+            self.minimap.hide()
+            self._refresh_board()
+        else:
+            self.stack.setCurrentIndex(0)
+            self.minimap.show()
+            self.scene.view_mode = mode
+            self.scene.refresh()
+            self._fit_view()
+        self.minimap.update()
+
+    def _zoom(self, factor):
+        self.view.scale(factor, factor)
+
+    def _fit_view(self):
+        self.view.fitInView(self.scene.sceneRect(), Qt.KeepAspectRatio)
+
+    # -- refresh ------------------------------------------------------------------
+    def refresh_all(self):
+        try:
+            self.scene.refresh()
+            self._refresh_tree()
+            self._refresh_board()
+            self._refresh_validation()
+            self._refresh_connect_targets()
+        except sqlite3.Error as exc:
+            logger.error("refresh_all failed: %s", exc, exc_info=True)
+            self.statusBar().showMessage(f"Database error while refreshing: {exc}")
+            return
+        self.set_view("graph")
+
+    def _refresh_tree(self):
+        self.tree.clear()
+
+        def add_branch(parent, data):
+            for key in sorted(data):
+                val = data[key]
+                item = QTreeWidgetItem(parent, [key])
+                if isinstance(val, dict) and "__node__" in val:
+                    item.setText(0, f"{key}  ({val['__type__']})")
+                elif isinstance(val, dict):
+                    add_branch(item, val)
+
+        add_branch(self.tree, self.db.get_folder_structure())
+        self.tree.expandAll()
+
+    def _refresh_board(self):
+        for status, lst in self.board_lists.items():
+            lst.clear()
+            for n in self.db.list_nodes():
+                if n.status != status:
+                    continue
+                colour = NODE_COLORS.get(n.type, "#95A5A6")
+                item = QListWidgetItem(f"[{n.type}] {n.name}\n{n.path}")
+                item.setData(Qt.UserRole, n.id)
+                item.setBackground(Qt.GlobalColor.transparent)
+                lst.addItem(item)
+
+    def _refresh_validation(self):
+        self.validation_list.clear()
+        v = self.db.validate()
+        total = sum(len(x) for x in v.values())
+        if total == 0:
+            self.validation_list.addItem("✓ No problems — graph is clean.")
+            return
+        for n in v["orphan_nodes"]:
+            self.validation_list.addItem(f"Orphan: {n['name']} ({n['type']}) — no connections")
+        for name in v["duplicate_names"]:
+            self.validation_list.addItem(f"Duplicate name: {name}")
+        for e in v["broken_edges"]:
+            self.validation_list.addItem(f"Broken edge: {e['id']}")
+        for n in v["invalid_paths"]:
+            self.validation_list.addItem(f"Invalid path: {n['name']} → {n['path']}")
+
+    def _refresh_connect_targets(self):
+        cur = self.connect_target.currentData()
+        self.connect_target.clear()
+        for n in self.db.list_nodes():
+            self.connect_target.addItem(f"{n.name} ({n.type})", n.id)
+        if cur:
+            idx = self.connect_target.findData(cur)
+            if idx >= 0:
+                self.connect_target.setCurrentIndex(idx)
+
+    # -- node CRUD ------------------------------------------------------------------
+    def create_node_from_template(self, node_type):
+        with self._db_guard("Create node"):
+            path, status = TEMPLATES[node_type]
+            base = Path(path).name
+            name = base
+            i = 2
+            while self.db.get_node_by_name(name):
+                name = f"{base}{i}"
+                i += 1
+            node = Node(name=name, type=node_type, path=path, status=status,
+                        purpose=f"New {node_type} — edit me in the Inspector",
+                        x=0.0, y=0.0)
+            self.db.add_node(node)
+            self.refresh_all()
+            self.select_node(node.id)
+            self.statusBar().showMessage(f"Created {node_type} '{name}' — rename it in the Inspector.")
+
+    def _on_empty_double_click(self, pos):
+        with self._db_guard("Create node"):
+            node = Node(name="NewNode", type="System",
+                        path="Content/Blueprints/System/NewNode", status="Idea",
+                        purpose="Double-click created node — edit in Inspector",
+                        x=float(pos.x()), y=float(pos.y()))
+            self.db.add_node(node)
+            self.scene.refresh()
+            self._refresh_tree()
+            self._refresh_board()
+            self.select_node(node.id)
+
+    def _on_node_moved(self, node_id, x, y):
+        with self._db_guard("Save node position"):
+            node = self.db.get_node(node_id)
+            if node:
+                node.x, node.y = float(x), float(y)
+                self.db.update_node(node)
+
+    def _on_canvas_selected(self, value):
+        if isinstance(value, str) and value.startswith("__connect__:"):
+            _, src, dst = value.split(":")
+            try:
+                self.db.add_edge(Edge(from_id=src, to_id=dst, relation="Uses"))
+                self.statusBar().showMessage("Edge created.")
+            except (ValueError, sqlite3.Error) as exc:
+                QMessageBox.warning(self, "Cannot connect", str(exc))
+            self.refresh_all()
+            self.select_node(dst)
+            return
+        self.select_node(value)
+
+    def _on_tree_clicked(self, item, _col):
+        # Tree items show "Name (Type)"; find the node by the name part.
+        text = item.text(0).split("  (")[0]
+        node = self.db.get_node_by_name(text)
+        if node:
+            self.select_node(node.id)
+
+    def _on_card_moved(self, node_id, new_status):
+        with self._db_guard("Move card"):
+            node = self.db.get_node(node_id)
+            if node and node.status != new_status:
+                node.status = new_status
+                self.db.update_node(node)
+                self.refresh_all()
+
+    def select_node(self, node_id):
+        self.selected_id = node_id
+        node = self.db.get_node(node_id) if node_id else None
+        if not node:
+            self.inspector_dock.hide()
+            return
+        self._building_inspector = True
+        self.f_name.setText(node.name)
+        self.f_path.setText(node.path)
+        self.f_type.setCurrentText(node.type)
+        self.f_status.setCurrentText(node.status)
+        self.f_tags.setText(node.tags)
+        self.f_purpose.setPlainText(node.purpose)
+        self.f_notes.setPlainText(node.notes)
+        self.f_extra.setPlainText(json.dumps(node.extra or {}, indent=2, ensure_ascii=False))
+        self._building_inspector = False
+        self._refresh_connect_targets()
+        self.inspector_dock.show()
+        # Highlight on canvas
+        item = self.scene.node_items.get(node_id)
+        if item:
+            self.scene.clearSelection()
+            item.setSelected(True)
+            self.view.centerOn(item)
+
+    def _schedule_inspector_save(self):
+        """M5: debounce inspector QTextEdit autosave (~500 ms)."""
+        if self._building_inspector or not self.selected_id:
+            return
+        self._inspector_timer.start()
+
+    def _save_inspector(self):
+        if self._building_inspector or not self.selected_id:
+            return
+        with self._db_guard("Save inspector"):
+            node = self.db.get_node(self.selected_id)
+            if not node:
+                return
+            node.name = self.f_name.text().strip() or node.name
+            node.path = self.f_path.text().strip()
+            node.type = self.f_type.currentText()
+            node.status = self.f_status.currentText()
+            node.tags = self.f_tags.text()
+            node.purpose = self.f_purpose.toPlainText()
+            node.notes = self.f_notes.toPlainText()
+            try:
+                node.extra = json.loads(self.f_extra.toPlainText() or "{}")
+            except ValueError:
+                QMessageBox.warning(self, "Extra JSON", "Extra is not valid JSON — kept the old value.")
+            self.db.update_node(node)
+            # Refresh views without losing the inspector
+            self.scene.refresh()
+            self._refresh_tree()
+            self._refresh_board()
+            self._refresh_validation()
+
+    def _delete_selected(self):
+        if not self.selected_id:
+            return
+        node = self.db.get_node(self.selected_id)
+        if node and QMessageBox.question(
+                self, "Delete", f"Delete node '{node.name}' and its edges?") == QMessageBox.Yes:
+            with self._db_guard("Delete node"):
+                # H4: auto-backup first, and keep the deleted node+edges in
+                # memory so Ctrl+Z (Undo Delete) can restore them.
+                self.db.save_snapshot(
+                    f"auto-backup before delete {node.name} {now_iso()}")
+                edges = [e.to_dict() for e in self.db.list_edges()
+                         if e.from_id == node.id or e.to_id == node.id]
+                self._last_deleted = (node.to_dict(), edges)
+                self.db.delete_node(node.id)
+                self.selected_id = None
+                self.inspector_dock.hide()
+                self.refresh_all()
+                self._undo_action.setEnabled(True)
+                self.statusBar().showMessage(
+                    f"Deleted '{node.name}' (auto-backup snapshot saved). "
+                    "Undo Delete (Ctrl+Z) restores it.")
+
+    def _undo_delete(self):
+        """H4: restore the last deleted node + its edges from memory."""
+        if not self._last_deleted:
+            return
+        node_dict, edge_dicts = self._last_deleted
+        self._last_deleted = None
+        self._undo_action.setEnabled(False)
+        with self._db_guard("Undo delete"):
+            if self.db.get_node(node_dict["id"]) is None:
+                self.db.add_node(Node(**{k: v for k, v in node_dict.items()
+                                         if k in Node.__dataclass_fields__}))
+            for ed in edge_dicts:
+                try:
+                    if (self.db.get_node(ed["from_id"]) is not None
+                            and self.db.get_node(ed["to_id"]) is not None):
+                        self.db.add_edge(Edge(**ed))
+                except ValueError:
+                    pass
+            self.refresh_all()
+            self.statusBar().showMessage(f"Restored '{node_dict['name']}'.")
+
+    def _connect_from_inspector(self):
+        if not self.selected_id:
+            return
+        target = self.connect_target.currentData()
+        if not target or target == self.selected_id:
+            return
+        try:
+            self.db.add_edge(Edge(from_id=self.selected_id, to_id=target,
+                                  relation=self.connect_rel.currentText()))
+        except (ValueError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "Cannot connect", str(exc))
+            return
+        self.refresh_all()
+        self.statusBar().showMessage("Edge created.")
+
+    def _search(self):
+        q = self.search_box.text().strip()
+        if not q:
+            return
+        try:
+            hits = self.db.search(q)
+        except sqlite3.Error as exc:
+            logger.error("Search failed: %s", exc)
+            self.statusBar().showMessage(f"Search failed: {exc}")
+            return
+        if not hits:
+            self.statusBar().showMessage(f"No node matches '{q}'.")
+            return
+        node = hits[0]
+        self.set_view("graph")
+        self.select_node(node.id)
+        self.statusBar().showMessage(f"Found: {node.name} ({node.type})")
+
+    # -- file actions ---------------------------------------------------------------
+    def _new_project(self):
+        if QMessageBox.question(self, "New Project", "Delete all nodes, edges and settings?") != QMessageBox.Yes:
+            return
+        with self._db_guard("New Project"):
+            # H4: auto-backup first, and NEVER delete snapshots — the
+            # auto-backup (and all older snapshots) must survive.
+            self.db.save_snapshot(f"auto-backup before new project {now_iso()}")
+            with self.db.conn:
+                self.db.conn.execute("DELETE FROM nodes")
+                self.db.conn.execute("DELETE FROM edges")
+            self.selected_id = None
+            self._last_deleted = None
+            self._undo_action.setEnabled(False)
+            self.refresh_all()
+            self.statusBar().showMessage(
+                "New project started — previous work saved as an auto-backup snapshot.")
+
+    def _open_db(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Open project DB", "", "SQLite DB (*.db);;All files (*)")
+        if not path:
+            return
+        # H3: validate the new file BEFORE closing the old connection.
+        try:
+            validate_db_file(path)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            QMessageBox.warning(self, "Cannot open database",
+                                f"'{path}' is not a valid Unreal Project Brain database:\n{exc}")
+            return
+        try:
+            new_db = ProjectDB(path)
+        except (sqlite3.Error, ValueError, FileNotFoundError) as exc:
+            logger.error("Open DB failed: %s", exc)
+            QMessageBox.critical(self, "Database error", f"Could not open {path}: {exc}")
+            return
+        self.db.close()
+        self.db = new_db
+        self.scene.db = self.db
+        self.selected_id = None
+        self.refresh_all()
+        self.statusBar().showMessage(f"Opened {path}")
+
+    def _save_snapshot(self):
+        with self._db_guard("Save snapshot"):
+            snap_id = self.db.save_snapshot(f"Snapshot {len(self.db.list_snapshots()) + 1}")
+            self.statusBar().showMessage(f"Snapshot saved: {snap_id}")
+
+    def _restore_snapshot(self):
+        snaps = self.db.list_snapshots()
+        if not snaps:
+            QMessageBox.information(self, "Snapshots", "No snapshots yet.")
+            return
+        latest = snaps[0]
+        if QMessageBox.question(self, "Restore", f"Restore '{latest['name']}'?") == QMessageBox.Yes:
+            try:
+                # H1: restore_snapshot validates + auto-backs up inside
+                # import_data; a corrupt snapshot leaves the DB unchanged.
+                self.db.restore_snapshot(latest["id"])
+            except (ValueError, sqlite3.Error) as exc:
+                logger.error("Restore snapshot failed: %s", exc)
+                QMessageBox.critical(self, "Restore failed", str(exc))
+                return
+            self.refresh_all()
+            self.statusBar().showMessage(
+                f"Restored '{latest['name']}' (previous state saved as auto-backup).")
+
+    def _import_unreal(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Pick a .uproject file", "", "Unreal project (*.uproject)")
+        if not path:
+            return
+        if self._import_thread is not None and self._import_thread.isRunning():
+            QMessageBox.information(self, "Import", "An import is already running.")
+            return
+        # H6: run the scan in a worker thread so the GUI stays responsive.
+        self._import_thread = QThread(self)
+        self._import_worker = AutoImportWorker(self.db.db_path, path)
+        self._import_worker.moveToThread(self._import_thread)
+        self._import_thread.started.connect(self._import_worker.run)
+        self._import_worker.progress.connect(self._on_import_progress)
+        self._import_worker.finished.connect(self._on_import_finished)
+        self._import_worker.error.connect(self._on_import_error)
+        self._import_worker.finished.connect(self._import_thread.quit)
+        self._import_worker.error.connect(self._import_thread.quit)
+        self._import_worker.finished.connect(self._import_worker.deleteLater)
+        self._import_worker.error.connect(self._import_worker.deleteLater)
+        self._import_thread.finished.connect(self._import_thread.deleteLater)
+        self._import_thread.finished.connect(self._clear_import_thread)
+        self.statusBar().showMessage("Importing from Unreal project…")
+        self._import_thread.start()
+
+    def _clear_import_thread(self):
+        self._import_thread = None
+        self._import_worker = None
+
+    def _on_import_progress(self, done, total, name):
+        if total:
+            self.statusBar().showMessage(f"Importing… {done}/{total} — {name}")
+        else:
+            self.statusBar().showMessage(f"Importing… {done} assets found — {name}")
+
+    def _on_import_finished(self, result):
+        self.refresh_all()
+        msg = f"Imported {result['created']} assets from {result['content_folder']}"
+        if result.get("capped"):
+            msg += " (capped at 5000 assets)"
+        if result.get("warnings"):
+            # M11: malformed .uproject (and other) warnings are shown,
+            # not silently swallowed.
+            for w in result["warnings"]:
+                logger.warning("Auto-import warning: %s", w)
+            msg += f" — {result['warnings'][0]}"
+        self.statusBar().showMessage(msg)
+
+    def _on_import_error(self, message):
+        logger.error("Auto-import error: %s", message)
+        QMessageBox.warning(self, "Import failed", message)
+        self.statusBar().showMessage(f"Import failed: {message}")
+
+    # -- exports (H5) -----------------------------------------------------------
+    def _confirm_overwrite(self, path: str) -> bool:
+        if Path(path).exists():
+            return QMessageBox.question(
+                self, "Overwrite?",
+                f"'{path}' already exists. Overwrite it?") == QMessageBox.Yes
+        return True
+
+    def _export_json(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export JSON", "project-brain.json", "JSON (*.json)")
+        if not path or not self._confirm_overwrite(path):
+            return
+        try:
+            Path(path).write_text(self.db.export_json(), encoding="utf-8")
+        except OSError as exc:
+            logger.error("Export JSON failed: %s", exc)
+            QMessageBox.critical(self, "Export failed", f"Could not write {path}:\n{exc}")
+            return
+        self.statusBar().showMessage(f"Exported JSON to {path}")
+
+    def _export_markdown(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export Markdown", "project-brain.md", "Markdown (*.md)")
+        if not path or not self._confirm_overwrite(path):
+            return
+        try:
+            Path(path).write_text(self.db.export_markdown(), encoding="utf-8")
+        except OSError as exc:
+            logger.error("Export Markdown failed: %s", exc)
+            QMessageBox.critical(self, "Export failed", f"Could not write {path}:\n{exc}")
+            return
+        self.statusBar().showMessage(f"Exported Markdown to {path}")
+
+    def _export_png(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export PNG", "graph.png", "PNG (*.png)")
+        if not path or not self._confirm_overwrite(path):
+            return
+        pix = self.view.grab()
+        try:
+            ok = pix.save(path)
+        except OSError as exc:
+            logger.error("Export PNG failed: %s", exc)
+            QMessageBox.critical(self, "Export failed", f"Could not write {path}:\n{exc}")
+            return
+        if not ok:
+            QMessageBox.critical(self, "Export failed",
+                                 f"Could not save PNG to {path}. Check the folder is writable.")
+            return
+        self.statusBar().showMessage(f"Exported PNG to {path}")
+
+    def _seed(self):
+        with self._db_guard("Seed MainMenu example"):
+            seed_mainmenu(self.db)
+            self.refresh_all()
+            self.statusBar().showMessage("MainMenu example seeded.")
+
+
+def main(db_path=None):
+    import sys
+    app = QApplication(sys.argv)
+    apply_theme(app)
+    try:
+        win = MainWindow(db_path)
+    except (sqlite3.Error, ValueError, FileNotFoundError) as exc:
+        logger.error("Could not open database: %s", exc)
+        QMessageBox.critical(None, "Cannot open database", str(exc))
+        return 1
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

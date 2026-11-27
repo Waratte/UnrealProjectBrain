@@ -39,8 +39,10 @@ async def _check_client(url, label):
         tools = await client.list_tools()
         names = sorted(t.name for t in tools)
         print(f"{label}: connected to {url}, {len(names)} tools: {names}")
-        assert len(names) == 11, names
+        assert len(names) == 22, names  # 11 read tools + 11 v4 build tools
         assert "get_map_info" in names and "list_maps" in names
+        assert "get_build_guide" in names and "create_node" in names \
+            and "validate_project" in names
         maps = await client.call_tool("list_maps", {})
         # fastmcp returns CallToolResult; .data holds the structured content
         maps_data = maps.data if hasattr(maps, "data") else json.loads(maps.content[0].text)

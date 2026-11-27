@@ -430,6 +430,143 @@ class ProjectDB:
             "SELECT * FROM nodes WHERE lower(name)=lower(?) LIMIT 1", (name,)).fetchone()
         return Node.from_row(row) if row else None
 
+    def get_node_by_path(self, path: str) -> Node | None:
+        row = self.conn.execute(
+            "SELECT * FROM nodes WHERE path=? LIMIT 1", (path,)).fetchone()
+        return Node.from_row(row) if row else None
+
+    def set_overview(self, fields: dict) -> dict:
+        """Update only the provided overview settings (v4 build tools)."""
+        allowed = {"game_name", "genre", "game_idea", "unreal_version",
+                   "naming_conventions", "global_rules", "uproject_path"}
+        updated = {}
+        for key, value in (fields or {}).items():
+            if value is None or key not in allowed:
+                continue
+            self.set_setting(key, str(value))
+            updated[key] = str(value)
+        return self.get_settings()
+
+    def create_node_atomic(self, node: Node, parent_id: str | None = None,
+                           relation: str = "Owns") -> Node:
+        """Insert a node (+ optional edge to a parent) in ONE transaction (v4).
+
+        Rejects a duplicate name (case-insensitive) or duplicate non-empty
+        path with a clear ValueError instead of silently overwriting.
+        The node is validated the same way as add_node() (type/status/path).
+        """
+        node.type = validate_node_type(node.type)
+        node.status = validate_status(node.status)
+        if not isinstance(node.name, str) or not node.name.strip():
+            raise ValueError("Node name must not be empty")
+        node.path = normalize_node_path(node.path, node.type)
+        relation = validate_relation(relation)
+        if self.get_node_by_name(node.name) is not None:
+            raise ValueError(f"A node named {node.name!r} already exists")
+        if node.path and self.get_node_by_path(node.path) is not None:
+            raise ValueError(f"A node with path {node.path!r} already exists")
+        if parent_id is not None and self.get_node(parent_id) is None:
+            raise ValueError(f"Parent node not found: {parent_id!r}")
+        if parent_id is not None and parent_id == node.id:
+            raise ValueError("A node cannot be its own parent")
+
+        def _apply():
+            with self.conn:
+                self.conn.execute(
+                    "INSERT INTO nodes(id,name,type,path,status,tags,notes,purpose,"
+                    "extra,x,y,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (node.id, node.name, node.type, node.path, node.status,
+                     node.tags, node.notes, node.purpose,
+                     json.dumps(node.extra or {}), node.x, node.y,
+                     node.created_at))
+                if parent_id is not None:
+                    self.conn.execute(
+                        "INSERT INTO edges(id,from_id,to_id,relation) VALUES (?,?,?,?)",
+                        (new_id(), parent_id, node.id, relation))
+        self._retry_locked(_apply)
+        return node
+
+    def update_node_fields(self, node_id: str, **fields) -> Node:
+        """Update only the provided fields of a node (v4 build tools).
+
+        Re-validates type/status/path and rejects a duplicate name/path
+        (excluding this node itself).
+        """
+        node = self.get_node(node_id)
+        if node is None:
+            raise ValueError(f"Node not found: {node_id!r}")
+        allowed = {"name", "type", "path", "status", "tags", "notes",
+                   "purpose", "extra"}
+        for key, value in fields.items():
+            if value is None or key not in allowed:
+                continue
+            if key == "extra" and not isinstance(value, dict):
+                raise ValueError("'extra' must be an object")
+            if key in ("name", "type", "path", "status", "tags", "notes", "purpose") \
+                    and not isinstance(value, str):
+                raise ValueError(f"{key!r} must be a string")
+            setattr(node, key, value)
+        if not node.name.strip():
+            raise ValueError("Node name must not be empty")
+        other = self.get_node_by_name(node.name)
+        if other is not None and other.id != node.id:
+            raise ValueError(f"A node named {node.name!r} already exists")
+        if node.path:
+            other = self.get_node_by_path(node.path)
+            if other is not None and other.id != node.id:
+                raise ValueError(f"A node with path {node.path!r} already exists")
+        return self.update_node(node)
+
+    def delete_node_with_backup(self, node_id: str) -> dict:
+        """Auto-backup snapshot, then delete a node + its edges (v4/H4)."""
+        node = self.get_node(node_id)
+        if node is None:
+            raise ValueError(f"Node not found: {node_id!r}")
+        edges = [e.to_dict() for e in self.list_edges()
+                 if e.from_id == node_id or e.to_id == node_id]
+        backup_id = self._auto_backup(f"delete node {node.name}")
+        self.delete_node(node_id)
+        logger.info("Deleted node %r (%d edges removed), backup %s",
+                    node.name, len(edges), backup_id)
+        return {"node": node.to_dict(), "edges_removed": edges,
+                "backup_snapshot_id": backup_id}
+
+    def delete_edge_by_ids(self, from_id: str, to_id: str,
+                           relation: str | None = None) -> int:
+        """Delete edge(s) between two nodes; returns how many were removed."""
+        if relation is not None:
+            relation = validate_relation(relation)
+
+        def _do():
+            if relation is not None:
+                cur = self.conn.execute(
+                    "DELETE FROM edges WHERE from_id=? AND to_id=? AND relation=?",
+                    (from_id, to_id, relation))
+            else:
+                cur = self.conn.execute(
+                    "DELETE FROM edges WHERE from_id=? AND to_id=?",
+                    (from_id, to_id))
+            self.conn.commit()
+            return cur.rowcount
+        return self._retry_locked(_do)
+
+    def clear_project(self) -> dict:
+        """Clear all nodes + edges, keeping snapshots and settings (v4).
+
+        Auto-saves a backup snapshot first. The caller must confirm
+        explicitly (BrainTools.clear_project requires confirm=True).
+        """
+        backup_id = self._auto_backup("clear project")
+        before = {"nodes": len(self.list_nodes()), "edges": len(self.list_edges())}
+
+        def _apply():
+            with self.conn:
+                self.conn.execute("DELETE FROM edges")
+                self.conn.execute("DELETE FROM nodes")
+        self._retry_locked(_apply)
+        logger.info("Project cleared (was %s), backup %s", before, backup_id)
+        return {"cleared": before, "backup_snapshot_id": backup_id}
+
     def list_nodes(self, node_type: str | None = None) -> list[Node]:
         if node_type:
             rows = self.conn.execute(

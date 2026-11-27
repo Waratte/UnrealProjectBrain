@@ -18,11 +18,12 @@ STYLESHEET = """
 QMainWindow, QWidget { background-color: #121417; color: #E8EAED; font-family: "Segoe UI", "Inter", sans-serif; font-size: 13px; }
 QDockWidget { background-color: #1A1D21; color: #E8EAED; }
 QDockWidget::title { background-color: #1A1D21; padding: 6px; }
-QTreeWidget, QListWidget, QTableWidget { background-color: #1A1D21; color: #E8EAED; border: 1px solid #2E333B; alternate-background-color: #23272E; }
+QTreeWidget, QListWidget, QTableWidget { background-color: #1A1D21; color: #E8EAED; border: 1px solid #2E333B; alternate-background-color: #23272E; font-size: 12px; }
+QTreeWidget::item, QListWidget::item { padding: 3px 4px; }
 QTreeWidget::item:selected, QListWidget::item:selected { background-color: #7C5CFF; color: white; }
 QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox { background-color: #23272E; color: #E8EAED; border: 1px solid #2E333B; border-radius: 6px; padding: 5px; }
 QComboBox QAbstractItemView { background-color: #23272E; color: #E8EAED; selection-background-color: #7C5CFF; }
-QPushButton { background-color: #23272E; color: #E8EAED; border: 1px solid #2E333B; border-radius: 6px; padding: 6px 12px; }
+QPushButton { background-color: #23272E; color: #E8EAED; border: 1px solid #2E333B; border-radius: 6px; padding: 5px 10px; }
 QPushButton:hover { border-color: #7C5CFF; }
 QPushButton:pressed { background-color: #7C5CFF; color: white; }
 QPushButton:checked { background-color: #7C5CFF; color: white; border-color: #7C5CFF; }

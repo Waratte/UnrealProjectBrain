@@ -14,6 +14,7 @@ from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
+from .canvas import NODE_H, NODE_W
 from .models import NODE_COLORS
 
 
@@ -34,7 +35,7 @@ class MinimapWidget(QWidget):
             return QRectF(-200, -200, 400, 400)
         rect = None
         for it in items:
-            r = QRectF(it.scenePos().x(), it.scenePos().y(), 190, 74)
+            r = QRectF(it.scenePos().x(), it.scenePos().y(), NODE_W, NODE_H)
             rect = r if rect is None else rect.united(r)
         return rect.adjusted(-40, -40, 40, 40)
 
@@ -72,7 +73,7 @@ class MinimapWidget(QWidget):
             node = getattr(item, "node", None)
             colour = NODE_COLORS.get(getattr(node, "type", ""), "#95A5A6")
             r = QRectF(item.scenePos().x() * scale + ox, item.scenePos().y() * scale + oy,
-                       190 * scale, 74 * scale)
+                       NODE_W * scale, NODE_H * scale)
             painter.fillRect(r, QColor(colour))
         # Viewport rectangle (what the main view currently shows).
         try:

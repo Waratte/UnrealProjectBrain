@@ -35,9 +35,9 @@ def run():
         assert isinstance(item.port, PortItem), nid
         assert item.port.node_id == nid
         port_pos = item.port_scene_pos()
-        assert abs(port_pos.x() - (item.scenePos().x() + 190)) < 1, port_pos
-        assert abs(port_pos.y() - (item.scenePos().y() + 37)) < 1, port_pos
-    print("drag-connect: every node has a port at its right edge (x+190, y+37)")
+        assert abs(port_pos.x() - (item.scenePos().x() + 220)) < 1, port_pos
+        assert abs(port_pos.y() - (item.scenePos().y() + 44)) < 1, port_pos
+    print("drag-connect: every node has a port at its right edge (x+220, y+44)")
 
     # 2. drag_connect() logic: creates a real edge row in the DB and redraws it.
     a = w.db.add_node(Node(name="NodeA", type="System", path="Content/Blueprints/System/NodeA",
@@ -74,7 +74,7 @@ def run():
     assert scene._drag_temp_line is not None
     scene.update_drag_connect(QPointF(200, 537))
     assert scene._drag_temp_line is not None
-    edge2 = scene.finish_drag_connect(dst_item.scenePos() + QPointF(95, 37))
+    edge2 = scene.finish_drag_connect(dst_item.scenePos() + QPointF(110, 44))
     assert edge2 is not None and edge2.from_id == c.id and edge2.to_id == d.id
     assert scene.drag_connect_from is None and scene._drag_temp_line is None
     assert any(e.from_id == c.id and e.to_id == d.id for e in w.db.list_edges())
@@ -108,6 +108,10 @@ def run():
           f"centre maps to scene ({centre.x():.0f}, {centre.y():.0f}), grab OK")
 
     # 7. Minimap click centres the main view (no crash offscreen).
+    # Zoom in first: when the whole graph already fits the viewport
+    # there is nothing to pan to, so centreOn legitimately does nothing.
+    w._zoom(1.5)
+    app.processEvents()
     before_centre = w.view.mapToScene(w.view.viewport().rect().center())
     w.minimap._centre_on_point(QPoint(10, 10))
     after_centre = w.view.mapToScene(w.view.viewport().rect().center())

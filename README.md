@@ -8,10 +8,68 @@ No AI inside either program. No direct connection to Unreal from either program.
   Drag from a node's purple port (right edge) onto another node to connect
   them; a minimap in the bottom-right of the canvas shows the whole graph
   and click-to-centre pans the main view.
-- **Part 2 — MCP server** (`mcp_server.py`): a separate, read-only MCP server.
-  It only serves the project knowledge stored by the GUI. Transports:
-  stdio (default, for Claude Code), HTTP (Streamable HTTP, `/mcp`) and
-  SSE (`/sse`) — all three were tested live, see Tests below.
+- **Part 2 — MCP server** (`mcp_server.py`): a separate MCP server.
+  It serves the project knowledge stored by the GUI — and, since v4,
+  it can also BUILD a project inside that DB from an AI client's
+  instructions (see "Building a project with AI via MCP" below).
+  Transports: stdio (default, for Claude Code), HTTP (Streamable HTTP,
+  `/mcp`) and SSE (`/sse`) — all three were tested live, see Tests below.
+
+## Building a project with AI via MCP (v4)
+
+Tell the AI what game you want, in plain language, and it builds the
+project structure inside Unreal Project Brain — you refine it afterwards
+in the GUI. The AI does the planning; the server only provides the
+protocol (`project://build-guide` / `get_build_guide()`) and validated
+write tools. It never invents systems you did not ask for.
+
+Example prompt to Claude Code (copy-paste, then describe your game):
+
+```text
+Using the project-brain MCP server, build my game in Unreal Project
+Brain. First read the build guide (resource project://build-guide),
+then read the current project with get_project_overview and
+get_project_graph. My game: [describe it here — e.g. "Space Shooter:
+the player ship fights waves of enemies. Maps: MainMenu and Gameplay.
+HUD widget, player character, enemy spawner."]
+Create the Game root, the maps, widgets, GameModes, characters and
+systems it needs, connect them, then call validate_project, fix any
+problems, and snapshot_project. Do not build anything in Unreal yet —
+I will refine the structure in the GUI first.
+```
+
+Claude Code workflow, step by step:
+1. `get_build_guide()` — the exact protocol: read state, plan nodes,
+   naming (`BP_`, `WBP_`, `Content/Maps/...`), allowed types/statuses/
+   relations, create, connect, validate, snapshot. Includes a worked
+   MainMenu example.
+2. `get_project_overview()` + `get_folder_structure()` +
+   `get_project_graph()` — current state; never duplicate an existing node.
+3. `set_project_overview(...)` — only the fields you described.
+4. `create_node(name, type, path, purpose, status, parent_name, relation)`
+   — one call per node; `parent_name` places it next to its parent and
+   creates the edge automatically. `create_edge(from_name, to_name,
+   relation)` for the rest.
+5. `validate_project()` — fix every problem (orphans, duplicates, bad paths).
+6. `snapshot_project(name="AI build: <game>")` — so you can roll back.
+7. Open the GUI — it auto-reloads (2 s watcher) and shows the AI's
+   graph for you to refine.
+
+Write tools (all validated, transactional with rollback, logged;
+delete/clear auto-save a backup snapshot first):
+`set_project_overview`, `create_node`, `update_node`, `delete_node`,
+`create_edge`, `delete_edge`, `snapshot_project`, `validate_project`,
+`clear_project(confirm=True)` — without `confirm=True` it refuses —
+and `build_project_scaffold(game_name, description, maps, systems)`,
+a thin optional helper that only creates the Game root plus exactly
+the maps/systems you named, with sensible default paths. The granular
+tools above are the primary path.
+
+> **Warning:** write tools change the shared DB. Run this server only
+> for your own AI client. Read tools stay open; HTTP/SSE still bind to
+> `127.0.0.1` by default and need `UPB_MCP_TOKEN` + `--allow-remote`
+> for any non-loopback bind. The GUI notices external (AI) changes
+> within ~2 seconds and reloads without losing your selection/view/zoom.
 
 An external client such as **Claude Code** connects to **both** MCP servers at once:
 this Project Brain server (for project context) and the Unreal MCP server
@@ -53,6 +111,48 @@ python mcp_server.py --db UnrealProjectBrain.db --transport sse --port 8766
 #    With UPB_MCP_TOKEN set, HTTP/SSE requests without
 #    `Authorization: Bearer <token>` are rejected with 401.
 ```
+
+## UI/UX rebuild — XMind-style Node section (v3)
+
+The Node Graph / Mind Map in v2 looked broken in the user's screenshot:
+tiny empty nodes far right, no labels, long diagonal edges, a huge
+empty canvas, and a left panel taking a third of the window. Root
+causes, all fixed and regression-tested in
+`tests/test_xmind_layout.py`:
+
+- **Empty nodes:** `NodeItem._build` created the title/type/path as
+  bare locals. PySide garbage-collects a `QGraphicsItem` wrapper with
+  no Python reference, deleting the underlying C++ item — so every
+  node rendered as an empty rectangle. All child items are now kept
+  in `NodeItem._texts` / named attributes, and the test asserts every
+  card's title and type/status text survives.
+- **Tiny nodes:** `_fit_view` fitted the fixed 2400×1600 scene rect,
+  so the 190 px cards rendered at 0.26× zoom (~49 px, ~3 px text).
+  Fit is now to the *content* bounding rect, capped at 100% zoom
+  (220 px cards render at 220 px on a 1600×1000 window), and the
+  scene rect grows/shrinks with the content.
+- **Diagonal edges:** edges were straight centre-to-centre lines.
+  They are now smooth cubic Bézier branches from one node's edge
+  to the facing edge of the next, with a pill label at the midpoint.
+- **XMind layout:** Mind Map is now a proper logic chart — Game
+  central topic, level-1 branches split left/right balanced by
+  subtree size, deeper levels stay on their parent's side, parents
+  sit on the vertical midpoint of their children, siblings never
+  overlap, orphans go in a labelled row below the tree. Double-click
+  a branch (or Collapse all / Expand all) collapses/expands it, with
+  a ▾/▸ badge on branch nodes.
+- **Left panel:** the Project dock is now fixed to 280–340 px
+  (was ~530 px); template buttons are in a 3×2 grid instead of one
+  row; the Validation list is capped at 170 px so the folder tree
+  is no longer cut off; tree items carry the node id (no more label
+  parsing) and show the full name as a tooltip.
+- **Zoom/pan:** refreshes no longer reset the view (zoom is stable
+  across saves); zoom is clamped to 0.2–2.0×; toolbar has Fit,
+  100%, Auto Layout, Collapse all and Expand all. New nodes are
+  created at the centre of the visible view, not stacked at (0,0);
+  Graph mode de-overlaps nodes that are stacked on one spot.
+- Node cards are now 220×88 with a type-coloured header strip,
+  a status dot, and elided title/path so long names never overflow.
 
 ## Security fixes in v2
 
@@ -157,14 +257,21 @@ while developing:
    and `get_dependencies("MainMenu")`, then use the Unreal MCP to build it
    in `Content/Maps/MainMenu` — without you re-explaining the structure.
 
-## MCP tools (read-only)
+## MCP tools
 
-`get_project_overview`, `get_game_idea`, `get_folder_structure`,
-`get_project_graph(limit?)`, `list_maps`, `get_map_info(map_name)`,
-`list_codes`, `get_code_info(code_name)`, `get_dependencies(node_name)`,
-`get_status_board`, `search_project(query, limit=50)`.
-Resource: `project://structure` (full graph as JSON).
-There are **no** write tools.
+Read tools (unchanged): `get_project_overview`, `get_game_idea`,
+`get_folder_structure`, `get_project_graph(limit?)`, `list_maps`,
+`get_map_info(map_name)`, `list_codes`, `get_code_info(code_name)`,
+`get_dependencies(node_name)`, `get_status_board`,
+`search_project(query, limit=50)`.
+Resources: `project://structure` (full graph as JSON),
+`project://build-guide` (v4, the AI build protocol).
+
+Write tools (v4 — see "Building a project with AI via MCP"):
+`get_build_guide`, `set_project_overview`, `create_node`,
+`update_node`, `delete_node`, `create_edge`, `delete_edge`,
+`snapshot_project`, `validate_project`, `clear_project(confirm=True)`,
+`build_project_scaffold`. Total: 22 tools (11 read + 11 build).
 
 ## Tests
 
@@ -174,12 +281,17 @@ FastMCP 4.2.5) for v2, including the new security-fix regression tests:
 ```bash
 python -m py_compile main_gui.py mcp_server.py unreal_project_brain/*.py tests/*.py
 python tests/test_db_and_mcp.py
+# v4 MCP build tests: guide, AI build workflow, rejections, scaffold,
+# FastMCP Client (22 tools), GUI auto-reload (needs PySide6):
+QT_QPA_PLATFORM=offscreen python tests/test_mcp_build.py
 # Security-fix regressions (H1-H6, M1-M6, M8-M10, M11, M7 — needs PySide6):
 QT_QPA_PLATFORM=offscreen python tests/test_security_fixes.py
 # GUI offscreen smoke test (needs PySide6):
 QT_QPA_PLATFORM=offscreen python tests/test_gui_offscreen.py
 # Drag-to-connect + minimap (needs PySide6, offscreen):
 QT_QPA_PLATFORM=offscreen python tests/test_canvas_features.py
+# XMind layout + UI/UX regressions (needs PySide6, offscreen):
+QT_QPA_PLATFORM=offscreen python tests/test_xmind_layout.py
 # Live HTTP/SSE test: starts the real server as a subprocess, connects a
 # real FastMCP Client over http://127.0.0.1:8765/mcp and /sse, lists tools
 # and calls list_maps + get_map_info("MainMenu"):
@@ -233,6 +345,7 @@ Produces `dist\UnrealProjectBrain.exe` (GUI, windowed) and
 | `tests/test_security_fixes.py` | v2 security-fix regression tests (H1-H6, M1-M6, M8-M10, M11, M7) |
 | `tests/test_gui_offscreen.py` | GUI offscreen smoke test |
 | `tests/test_canvas_features.py` | Drag-to-connect + minimap tests (offscreen) |
+| `tests/test_xmind_layout.py` | XMind layout + UI/UX regressions (offscreen) |
 | `tests/test_http_live.py` | Live HTTP/SSE test (real server subprocess + real client) |
 | `.mcp.json` | Claude Code config example |
 | `build_windows.bat` / `.ps1` | PyInstaller build for Windows |

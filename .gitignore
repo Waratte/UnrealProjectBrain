@@ -1,3 +1,13 @@
+# Unreal Project Brain - do not commit these
+.venv/
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+*.log
 [Dd]ist/
 [Bb]uild/
-.venv/
+dist/
+build/
+.venv-upb*/

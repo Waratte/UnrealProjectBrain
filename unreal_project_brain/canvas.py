@@ -1,35 +1,61 @@
-"""Visual canvas: QGraphicsScene with draggable coloured nodes and labelled edges.
+"""Visual canvas: QGraphicsScene with draggable coloured nodes and
+curved, labelled branches — XMind-style.
+
+What XMind does, and what this canvas now does:
+- One central topic (the Game node) with main branches radiating
+  left and right, balanced by subtree size; every deeper level
+  continues on its parent's side. One idea per node, one parent
+  per node in the tree (extra edges are drawn as curves too).
+- Branches are smooth cubic curves from one node's edge to the
+  next node's edge — never straight centre-to-centre diagonals.
+- Labels are always readable: every text item is kept in a Python
+  reference (see NodeItem._texts), because a QGraphicsTextItem
+  created as a bare local is garbage-collected by PySide and the
+  node renders as an empty rectangle. That GC bug was the cause of
+  the "tiny empty nodes" in the user's screenshot, together with
+  _fit_view fitting the fixed 2400x1600 scene rect (scale 0.26).
+- Fit is to the *content* bounding rect, capped at 100% zoom, and
+  refreshes never reset the user's zoom/pan.
 
 Two layouts share the same data:
+- "mindmap": XMind logic-chart layout, computed in memory (never
+  written to the DB). Double-click a branch node to collapse/expand
+  its descendants; toolbar buttons collapse/expand all.
 - "graph": free layout, nodes at their stored x/y, draggable.
-- "mindmap": Game node in the centre, everything else in radial branches.
-Connect is done honestly, not faked: select a node, press Connect in the
-inspector, then click the target node on the canvas (or pick it in the
-inspector). Dragging a node moves it and autosaves its new position.
+  If stored positions are degenerate (several nodes stacked on
+  exactly the same spot, e.g. all at 0,0 from 1-click creates) the
+  scene de-overlaps them with the tree layout and persists it.
 
-Drag-to-connect (added): every node has a visible circular port on its
-right edge. Drag from that port: a temporary dashed line follows the
-mouse; dropping on another node creates a real edge row in the DB
-(default relation "Uses", changeable afterwards via the Inspector
-connect / by deleting and re-creating with another relation) and the
-edge is redrawn with its label. See GraphScene.drag_connect().
+Connect is done honestly, not faked: drag from a node's purple
+port, or select a node, press Connect in the inspector, then click
+the target node. Both paths write a real edge row to the DB.
 """
 from __future__ import annotations
 
 import math
-from collections import deque
+from collections import defaultdict, deque
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QBrush, QColor, QFont, QPen
+from PySide6.QtGui import (
+    QBrush, QColor, QFont, QFontMetricsF, QPainterPath, QPen,
+)
 from PySide6.QtWidgets import (
-    QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem, QGraphicsRectItem,
-    QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsTextItem,
+    QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem,
+    QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene,
+    QGraphicsSimpleTextItem,
 )
 
 from .models import NODE_COLORS, Edge
 
-NODE_W, NODE_H = 190, 74
+NODE_W, NODE_H = 220, 88
 PORT_R = 7
+H_GAP = 90   # horizontal gap between tree levels
+V_GAP = 30   # vertical gap between sibling nodes
+COLLAPSE_R = 9
+
+
+def _elide(text: str, font: QFont, width: float) -> str:
+    return QFontMetricsF(font).elidedText(text, Qt.ElideRight, int(width))
 
 
 class PortItem(QGraphicsEllipseItem):
@@ -45,11 +71,15 @@ class PortItem(QGraphicsEllipseItem):
         self.setBrush(QBrush(QColor("#7C5CFF")))
         self.setPen(QPen(QColor("#E8EAED"), 1.5))
         self.setZValue(10)
-        # Do not let the port itself become the selected/moved item.
         self.setFlag(QGraphicsItem.ItemIsSelectable, False)
 
 
 class NodeItem(QGraphicsRectItem):
+    """One node card. ALL child items are kept in self._texts / named
+    attributes: PySide garbage-collects a QGraphicsItem wrapper with no
+    Python reference, deleting the underlying C++ item, which used to
+    make every node render as an empty rectangle."""
+
     def __init__(self, node, scene):
         super().__init__(0, 0, NODE_W, NODE_H)
         self.node_id = node.id
@@ -60,16 +90,14 @@ class NodeItem(QGraphicsRectItem):
         self.setFlag(QGraphicsItem.ItemSendsGeometryChanges, True)
         self.setPos(node.x, node.y)
         self.setZValue(2)
-        # M6: DB writes happen only on mouse-release (see commit_pending_moves),
-        # not on every pixel move. _pending_pos is the latest visual position,
-        # _committed_pos the last position written to the DB.
         self._pending_pos = QPointF(node.x, node.y)
         self._committed_pos = QPointF(node.x, node.y)
+        self._texts: list = []  # every text/shape child, kept alive
         self._build()
         self.port = PortItem(self)
+        self.collapse_badge = None
 
     def port_scene_pos(self) -> QPointF:
-        """Scene coordinates of the centre of this node's connection port."""
         return self.scenePos() + QPointF(NODE_W, NODE_H / 2)
 
     def _build(self):
@@ -77,51 +105,102 @@ class NodeItem(QGraphicsRectItem):
         color = "#E74C3C" if bad else NODE_COLORS.get(self.node.type, "#95A5A6")
         self.setBrush(QBrush(QColor("#23272E")))
         self.setPen(QPen(QColor(color), 2))
-        title = QGraphicsTextItem(self.node.name, self)
-        title.setDefaultTextColor(QColor("#E8EAED"))
-        title.setFont(QFont("Segoe UI", 11, QFont.Bold))
-        title.setPos(10, 6)
-        title.setTextWidth(NODE_W - 20)
-        sub = QGraphicsTextItem(f"{self.node.type}  •  {self.node.status}", self)
-        sub.setDefaultTextColor(QColor(color))
-        sub.setFont(QFont("Segoe UI", 9))
-        sub.setPos(10, 30)
-        path = QGraphicsTextItem(self.node.path or "—", self)
-        path.setDefaultTextColor(QColor("#9AA0A6"))
-        path.setFont(QFont("Segoe UI", 8))
-        path.setPos(10, 50)
-        path.setTextWidth(NODE_W - 20)
+        # Coloured header strip (type colour) — the node's identity at a glance.
+        strip = QGraphicsRectItem(1, 1, NODE_W - 2, 6, self)
+        strip.setBrush(QBrush(QColor(color)))
+        strip.setPen(QPen(Qt.NoPen))
+        self._texts.append(strip)
+        # Status dot, top-right.
+        dot = QGraphicsEllipseItem(NODE_W - 22, 14, 9, 9, self)
+        dot.setBrush(QBrush(QColor("#27AE60" if self.node.status in ("Done", "Tested") else color)))
+        dot.setPen(QPen(Qt.NoPen))
+        self._texts.append(dot)
+        # Title — elided so long names never overflow the card.
+        title_font = QFont("Segoe UI", 12, QFont.Bold)
+        title = QGraphicsSimpleTextItem(_elide(self.node.name, title_font, NODE_W - 40), self)
+        title.setBrush(QBrush(QColor("#E8EAED")))
+        title.setFont(title_font)
+        title.setPos(10, 12)
+        self._texts.append(title)
+        # Type + status.
+        sub_font = QFont("Segoe UI", 9)
+        sub = QGraphicsSimpleTextItem(f"{self.node.type}  •  {self.node.status}", self)
+        sub.setBrush(QBrush(QColor(color)))
+        sub.setFont(sub_font)
+        sub.setPos(10, 38)
+        self._texts.append(sub)
+        # Path, elided.
+        path_font = QFont("Segoe UI", 8)
+        path = QGraphicsSimpleTextItem(
+            _elide(self.node.path or "—", path_font, NODE_W - 20), self)
+        path.setBrush(QBrush(QColor("#9AA0A6")))
+        path.setFont(path_font)
+        path.setPos(10, 60)
+        self._texts.append(path)
+
+    def set_collapse_badge(self, collapsed: bool):
+        """Small ▾ / ▸ badge, bottom-right, for branch nodes in Mind Map."""
+        if self.collapse_badge is None:
+            badge = QGraphicsSimpleTextItem("▸", self)
+            badge.setBrush(QBrush(QColor("#E8EAED")))
+            badge.setFont(QFont("Segoe UI", 11, QFont.Bold))
+            badge.setPos(NODE_W - 22, NODE_H - 24)
+            badge.setZValue(11)
+            self.collapse_badge = badge
+            self._texts.append(badge)
+        self.collapse_badge.setText("▸" if collapsed else "▾")
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemPositionHasChanged:
-            # M6: record the pending position and redraw edges only.
-            # The DB is NOT written here; GraphScene.commit_pending_moves()
-            # writes it once on mouse-release (or after a 200 ms debounce).
             self._pending_pos = QPointF(value.x(), value.y())
             self._scene.on_node_moved(self.node_id, value.x(), value.y())
+        if change == QGraphicsItem.ItemSelectedHasChanged:
+            color = NODE_COLORS.get(self.node.type, "#95A5A6")
+            self.setPen(QPen(QColor("#E8EAED" if value else color), 3 if value else 2))
         return super().itemChange(change, value)
 
 
-class EdgeItem(QGraphicsLineItem):
+class EdgeItem(QGraphicsPathItem):
+    """A smooth cubic branch curve, with a pill label at its midpoint."""
+
     def __init__(self, edge, from_item, to_item):
         super().__init__()
         self.edge = edge
         self.from_item = from_item
         self.to_item = to_item
-        self.label = QGraphicsSimpleTextItem(edge.relation)
-        self.label.setBrush(QBrush(QColor("#9AA0A6")))
-        self.label.setFont(QFont("Segoe UI", 9))
-        self.setPen(QPen(QColor("#7C5CFF"), 1.5, Qt.DashLine))
+        self.setPen(QPen(QColor("#7C5CFF"), 1.75))
         self.setZValue(1)
+        # Label + its background pill — both kept alive as attributes.
+        self.label = QGraphicsSimpleTextItem(edge.relation)
+        self.label.setBrush(QBrush(QColor("#E8EAED")))
+        self.label.setFont(QFont("Segoe UI", 9))
+        self.label.setZValue(2)
+        self.label_bg = QGraphicsRectItem()
+        self.label_bg.setBrush(QBrush(QColor("#2E333B")))
+        self.label_bg.setPen(QPen(QColor("#7C5CFF"), 1))
+        self.label_bg.setZValue(1)
 
     def update_pos(self):
-        a = self.from_item.scenePos() + QPointF(NODE_W / 2, NODE_H / 2)
-        b = self.to_item.scenePos() + QPointF(NODE_W / 2, NODE_H / 2)
-        self.setLine(a.x(), a.y(), b.x(), b.y())
-        mid = QPointF((a.x() + b.x()) / 2, (a.y() + b.y()) / 2)
-        self.label.setPos(mid)
-        # label must be added to the scene once by the caller
-        return self.label
+        a = self.from_item.scenePos()
+        b = self.to_item.scenePos()
+        # Attach to the facing edges, never the centres.
+        if b.x() >= a.x():
+            start = QPointF(a.x() + NODE_W, a.y() + NODE_H / 2)
+            end = QPointF(b.x(), b.y() + NODE_H / 2)
+        else:
+            start = QPointF(a.x(), a.y() + NODE_H / 2)
+            end = QPointF(b.x() + NODE_W, b.y() + NODE_H / 2)
+        dx = max(40.0, abs(end.x() - start.x()) / 2)
+        path = QPainterPath(start)
+        path.cubicTo(QPointF(start.x() + dx, start.y()),
+                     QPointF(end.x() - dx, end.y()), end)
+        self.setPath(path)
+        mid = QPointF((start.x() + end.x()) / 2, (start.y() + end.y()) / 2)
+        br = self.label.boundingRect()
+        self.label_bg.setRect(mid.x() - br.width() / 2 - 5, mid.y() - br.height() / 2 - 2,
+                              br.width() + 10, br.height() + 4)
+        self.label.setPos(mid.x() - br.width() / 2, mid.y() - br.height() / 2)
+        return self.label, self.label_bg
 
 
 class GraphScene(QGraphicsScene):
@@ -135,21 +214,169 @@ class GraphScene(QGraphicsScene):
         self.bad_ids: set[str] = set()
         self.view_mode = "graph"  # or "mindmap"
         self.pending_connect_from: str | None = None
-        # Drag-to-connect state
         self.drag_connect_from: str | None = None
         self._drag_temp_line: QGraphicsLineItem | None = None
-        # callbacks set by MainWindow
-        self.on_node_selected = None  # fn(node_id)
-        self.on_empty_double_click = None  # fn(QPointF)
-        self.on_node_moved_db = None  # fn(node_id, x, y)
-        self.on_scene_changed = None  # fn() -- e.g. refresh the minimap
-        self.setSceneRect(QRectF(-1200, -800, 2400, 1600))
-        # M6: 200 ms debounce fallback — commits a pending move if the
-        # mouse-release is ever missed (e.g. programmatic moves).
+        self.collapsed: set[str] = set()
+        self.children_map: dict[str, list[str]] = {}
+        self._tree_root_id: str | None = None
+        self.on_node_selected = None
+        self.on_empty_double_click = None
+        self.on_node_moved_db = None
+        self.on_scene_changed = None
+        self.setSceneRect(QRectF(-400, -300, 800, 600))
         self._move_commit_timer = QTimer()
         self._move_commit_timer.setSingleShot(True)
         self._move_commit_timer.setInterval(200)
         self._move_commit_timer.timeout.connect(self.commit_pending_moves)
+
+    # -- content bounds ------------------------------------------------------
+    def content_rect(self) -> QRectF:
+        """Tight bounding rect of all node cards (what Fit should fit)."""
+        rect = None
+        for item in self.node_items.values():
+            r = QRectF(item.scenePos().x(), item.scenePos().y(), NODE_W, NODE_H)
+            rect = r if rect is None else rect.united(r)
+        return rect if rect is not None else QRectF(-200, -150, 400, 300)
+
+    # -- tree (XMind logic chart) -------------------------------------------
+    def build_tree(self, nodes):
+        """BFS tree from the Game node over undirected edges.
+
+        Returns (root_id, children, parent, orphans): each node has one
+        parent, children are ordered deterministically by type then name.
+        """
+        by_id = {n.id: n for n in nodes}
+        game = next((n for n in nodes if n.type == "Game"), nodes[0] if nodes else None)
+        if not game:
+            return None, {}, {}, list(nodes)
+        adj: dict[str, list[str]] = defaultdict(list)
+        for e in self.db.list_edges():
+            if e.from_id in by_id and e.to_id in by_id:
+                adj[e.from_id].append(e.to_id)
+                adj[e.to_id].append(e.from_id)
+        for k in adj:
+            adj[k] = sorted(set(adj[k]), key=lambda nid: (by_id[nid].type, by_id[nid].name))
+        children: dict[str, list[str]] = defaultdict(list)
+        parent: dict[str, str] = {}
+        seen = {game.id}
+        queue = deque([game.id])
+        while queue:
+            cur = queue.popleft()
+            for nxt in adj.get(cur, []):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    parent[nxt] = cur
+                    children[cur].append(nxt)
+                    queue.append(nxt)
+        orphans = [n for n in nodes if n.id not in seen]
+        return game.id, children, parent, orphans
+
+    def _subtree_units(self, nid, children):
+        """Height of a subtree in node units (leaf = 1)."""
+        kids = [c for c in children.get(nid, []) if c not in self.collapsed]
+        if not kids:
+            return 1
+        return sum(self._subtree_units(c, children) for c in kids)
+
+    def layout_tree(self, nodes):
+        """XMind logic chart, in memory only (positions are NOT saved).
+
+        Root centred; level-1 branches split left/right, balanced by
+        subtree size (largest first, alternating sides); deeper levels
+        stay on their parent's side. Siblings never overlap: a parent
+        sits on the vertical midpoint of its children.
+        Returns the list of (node, x, y) positions.
+        """
+        root_id, children, _parent, orphans = self.build_tree(nodes)
+        self.children_map = {k: list(v) for k, v in children.items()}
+        self._tree_root_id = root_id
+        if root_id is None:
+            return []
+        by_id = {n.id: n for n in nodes}
+        visible_children = {k: [c for c in v if c not in self.collapsed]
+                            for k, v in children.items()}
+        # Side for each level-1 branch: alternate right/left, largest first.
+        side: dict[str, int] = {root_id: 0}
+        lvl1 = sorted(visible_children.get(root_id, []),
+                      key=lambda nid: -self._subtree_units(nid, visible_children))
+        for i, nid in enumerate(lvl1):
+            side[nid] = 1 if i % 2 == 0 else -1
+        # Propagate side down the tree.
+        queue = deque(lvl1)
+        while queue:
+            cur = queue.popleft()
+            for nxt in visible_children.get(cur, []):
+                side[nxt] = side[cur]
+                queue.append(nxt)
+        unit = NODE_H + V_GAP
+        positions: dict[str, tuple[float, float]] = {}
+        cursor = [0.0]  # next free leaf slot, in node units
+
+        def place(nid, depth):
+            kids = visible_children.get(nid, [])
+            if not kids:
+                y = cursor[0] * unit
+                cursor[0] += 1
+            else:
+                tops = []
+                for c in kids:
+                    place(c, depth + 1)
+                    tops.append(positions[c][1])
+                y = (tops[0] + tops[-1]) / 2
+            if depth == 0:
+                x = -NODE_W / 2
+            else:
+                x = side[nid] * depth * (NODE_W + H_GAP)
+                if side[nid] < 0:
+                    x -= NODE_W
+            positions[nid] = (x, y)
+
+        place(root_id, 0)
+        # Centre the whole tree vertically on the root.
+        root_y = positions[root_id][1]
+        for nid in positions:
+            x, y = positions[nid]
+            positions[nid] = (x, y - root_y - NODE_H / 2)
+        # Orphans: a labelled row below the tree, never scattered far away.
+        if orphans:
+            bottom = max(y + NODE_H for _, y in positions.values())
+            left = min(x for x, _ in positions.values())
+            for i, n in enumerate(sorted(orphans, key=lambda n: n.name)):
+                positions[n.id] = (left + i * (NODE_W + 40), bottom + 110)
+        return [(by_id[nid], x, y) for nid, (x, y) in positions.items()]
+
+    def apply_tree_layout(self, persist: bool = False):
+        """Apply the XMind tree layout; persist positions to the DB if asked
+        (Auto Layout button). Returns the number of nodes laid out."""
+        nodes = self.db.list_nodes()
+        placed = self.layout_tree(nodes)
+        for node, x, y in placed:
+            node.x, node.y = float(x), float(y)
+            if persist:
+                try:
+                    self.db.update_node(node)
+                except Exception:
+                    pass
+        return len(placed)
+
+    def toggle_collapse(self, node_id: str) -> bool:
+        """Collapse/expand a branch in Mind Map view. Returns new state."""
+        if node_id in self.collapsed:
+            self.collapsed.discard(node_id)
+            return False
+        kids = self.children_map.get(node_id, [])
+        if not kids:
+            return False
+        self.collapsed.add(node_id)
+        return True
+
+    def collapse_all(self):
+        self.collapsed = {nid for nid, kids in self.children_map.items() if kids}
+        self.refresh()
+
+    def expand_all(self):
+        self.collapsed = set()
+        self.refresh()
 
     # -- data ---------------------------------------------------------------
     def refresh(self):
@@ -162,21 +389,29 @@ class GraphScene(QGraphicsScene):
         self.bad_ids |= {n["id"] for n in validation["invalid_paths"]}
         nodes = self.db.list_nodes()
         if self.view_mode == "mindmap":
-            self._layout_mindmap(nodes)
-            # M7: grow the scene rect to fit the laid-out nodes.
-            if nodes:
-                rect = None
-                for n in nodes:
-                    r = QRectF(n.x, n.y, NODE_W, NODE_H)
-                    rect = r if rect is None else rect.united(r)
-                if rect is not None:
-                    self.setSceneRect(
-                        rect.adjusted(-300, -300, 300, 300).united(
-                            QRectF(-1200, -800, 2400, 1600)))
+            placed = self.layout_tree(nodes)
+            visible_ids = {n.id for n, _x, _y in placed}
+            for node, x, y in placed:
+                node.x, node.y = float(x), float(y)
+            nodes = [n for n in nodes if n.id in visible_ids]
+        elif nodes:
+            # Graph mode: de-overlap degenerate stored positions (several
+            # nodes stacked on the same spot, e.g. all created at 0,0).
+            spots: dict[tuple, list] = defaultdict(list)
+            for n in nodes:
+                spots[(round(n.x), round(n.y))].append(n)
+            if any(len(v) > 1 for v in spots.values()):
+                self.apply_tree_layout(persist=True)
+                nodes = self.db.list_nodes()
         for node in nodes:
             item = NodeItem(node, self)
             self.addItem(item)
             self.node_items[node.id] = item
+        # Collapse badges (Mind Map only, branch nodes).
+        if self.view_mode == "mindmap":
+            for nid, item in self.node_items.items():
+                if self.children_map.get(nid):
+                    item.set_collapse_badge(nid in self.collapsed)
         for edge in self.db.list_edges():
             a = self.node_items.get(edge.from_id)
             b = self.node_items.get(edge.to_id)
@@ -184,50 +419,14 @@ class GraphScene(QGraphicsScene):
                 continue
             ei = EdgeItem(edge, a, b)
             self.addItem(ei)
-            label = ei.update_pos()
+            label, bg = ei.update_pos()
+            self.addItem(bg)
             self.addItem(label)
             self.edge_items.append(ei)
+        rect = self.content_rect().adjusted(-160, -120, 160, 120)
+        self.setSceneRect(rect)
         if self.on_scene_changed:
             self.on_scene_changed()
-
-    def _layout_mindmap(self, nodes):
-        """Radial tree: Game at (0,0), its neighbours on a ring, rest further out."""
-        by_id = {n.id: n for n in nodes}
-        game = next((n for n in nodes if n.type == "Game"), nodes[0] if nodes else None)
-        if not game:
-            return
-        game.x, game.y = -95.0, -37.0
-        # BFS levels from the Game node
-        adj: dict[str, list[str]] = {}
-        for e in self.db.list_edges():
-            adj.setdefault(e.from_id, []).append(e.to_id)
-            adj.setdefault(e.to_id, []).append(e.from_id)
-        levels: dict[str, int] = {game.id: 0}
-        queue = deque([game.id])
-        while queue:
-            cur = queue.popleft()
-            for nxt in adj.get(cur, []):
-                if nxt not in levels:
-                    levels[nxt] = levels[cur] + 1
-                    queue.append(nxt)
-        # Group by level, place each level on a ring / column
-        from collections import defaultdict
-        by_level: dict[int, list] = defaultdict(list)
-        for n in nodes:
-            by_level[levels.get(n.id, 2)].append(n)
-        for level, group in by_level.items():
-            if level == 0:
-                continue
-            # M7: size the ring by node count so nodes on a crowded ring
-            # do not overlap: circumference must fit len(group) nodes.
-            min_ring = math.ceil(len(group) * (NODE_W + 40) / (2 * math.pi))
-            radius = max(340 * level, min_ring)
-            for i, n in enumerate(group):
-                angle = (2 * math.pi * i / max(len(group), 1)) - math.pi / 2
-                n.x = radius * math.cos(angle) - NODE_W / 2
-                n.y = radius * math.sin(angle) - NODE_H / 2
-        # Nodes unreachable from Game go in a column on the right
-        # (levels.get default 2 already places them; nothing else needed)
 
     # -- drag-to-connect ------------------------------------------------------
     def _item_at(self, scene_pos):
@@ -236,7 +435,6 @@ class GraphScene(QGraphicsScene):
         return self.itemAt(scene_pos, self.views()[0].transform())
 
     def _node_item_at(self, scene_pos):
-        """NodeItem at a scene position, or None (walks up from child items)."""
         item = self._item_at(scene_pos)
         while item is not None:
             if isinstance(item, NodeItem):
@@ -253,13 +451,6 @@ class GraphScene(QGraphicsScene):
         return None
 
     def drag_connect(self, src_id: str, dst_id: str, relation: str = "Uses"):
-        """Create an edge src -> dst in the DB and redraw. Returns the Edge or None.
-
-        This is the single implementation used by both the mouse drag handler
-        and the tests, so a passing test proves the drag path really writes
-        an edge row. Self-edges and duplicate (src, dst, relation) edges are
-        rejected by ProjectDB.add_edge (ValueError / existing edge returned).
-        """
         if not src_id or not dst_id or src_id == dst_id:
             return None
         if src_id not in self.node_items or dst_id not in self.node_items:
@@ -317,12 +508,6 @@ class GraphScene(QGraphicsScene):
             self._drag_temp_line = None
 
     def on_node_moved(self, node_id, x, y):
-        """Visual-only move handling (M6): redraw edges + minimap.
-
-        The DB write is deliberately NOT done here — a drag fires this
-        for every pixel. See commit_pending_moves(), called on
-        mouse-release (plus a 200 ms debounce timer as a fallback).
-        """
         for ei in self.edge_items:
             ei.update_pos()
         if self.on_scene_changed:
@@ -330,7 +515,6 @@ class GraphScene(QGraphicsScene):
         self._move_commit_timer.start()
 
     def commit_pending_moves(self):
-        """Write each moved node's final position to the DB, once per node."""
         self._move_commit_timer.stop()
         for node_id, item in list(self.node_items.items()):
             pending = getattr(item, "_pending_pos", None)
@@ -343,28 +527,31 @@ class GraphScene(QGraphicsScene):
 
     # -- interaction ---------------------------------------------------------
     def mouseDoubleClickEvent(self, event):
-        item = self.itemAt(event.scenePos(), self.views()[0].transform()) if self.views() else None
+        item = self._node_item_at(event.scenePos())
+        if item is not None and self.view_mode == "mindmap":
+            # XMind: double-click a branch collapses / expands it.
+            if self.children_map.get(item.node_id):
+                self.toggle_collapse(item.node_id)
+                self.refresh()
+                return
         if item is None and self.on_empty_double_click:
             self.on_empty_double_click(event.scenePos())
             return
         super().mouseDoubleClickEvent(event)
 
     def mousePressEvent(self, event):
-        # Drag-to-connect starts on a node's port, not on the node body.
         port = self._port_at(event.scenePos())
         if port is not None:
             self.start_drag_connect(port.node_id, event.scenePos())
-            return  # do not start a node drag
+            return
         super().mousePressEvent(event)
         selected = self.selectedItems()
         if selected and isinstance(selected[0], NodeItem):
             nid = selected[0].node_id
             if self.pending_connect_from and self.pending_connect_from != nid:
-                # Connect mode: second click completes the edge
                 src = self.pending_connect_from
                 self.pending_connect_from = None
                 if self.on_node_selected:
-                    # MainWindow handles the actual edge creation via callback
                     self.on_node_selected(f"__connect__:{src}:{nid}")
                 return
             if self.on_node_selected:
@@ -381,5 +568,4 @@ class GraphScene(QGraphicsScene):
             self.finish_drag_connect(event.scenePos())
             return
         super().mouseReleaseEvent(event)
-        # M6: a drag ends here — commit each moved node's final position once.
         self.commit_pending_moves()

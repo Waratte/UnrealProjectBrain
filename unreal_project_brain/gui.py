@@ -157,6 +157,83 @@ class MainWindow(QMainWindow):
         self._import_worker: AutoImportWorker | None = None
         self._setup_ui()
         self.refresh_all()
+        self.set_view("graph")  # initial view only; refresh_all never resets it
+        # v4: watch the shared DB file — the MCP/AI may change it while the
+        # GUI is open. A 2 s timer checks the file signature (db + -wal +
+        # -shm, since WAL writes land in -wal first); an external change
+        # reloads the views without losing selection/view/zoom if possible.
+        self._db_signature = self._db_file_signature()
+        self._reloading = False
+        self._watch_timer = QTimer(self)
+        self._watch_timer.setInterval(2000)
+        self._watch_timer.timeout.connect(self.check_external_db_change)
+        self._watch_timer.start()
+
+    def _db_file_signature(self):
+        """(mtime, size) of the DB file and its WAL/SHM sidecars, if any."""
+        import os
+        sig = []
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(str(self.db.db_path) + suffix)
+            try:
+                st = os.stat(p)
+                sig.append((suffix, st.st_mtime_ns, st.st_size))
+            except OSError:
+                sig.append((suffix, None, None))
+        return tuple(sig)
+
+    def check_external_db_change(self):
+        """Reload the views if the DB file changed outside the GUI (v4).
+
+        Public so tests can trigger it directly. Safe to call often:
+        it returns immediately when nothing changed.
+        """
+        if getattr(self, "_reloading", False):
+            return
+        if getattr(self, "_import_thread", None) is not None \
+                and self._import_thread.isRunning():
+            return
+        try:
+            sig = self._db_file_signature()
+        except Exception:
+            return
+        if sig == getattr(self, "_db_signature", None):
+            return
+        self._reload_from_disk()
+
+    def _reload_from_disk(self):
+        """Reopen the DB and refresh, preserving selection/view/zoom."""
+        self._reloading = True
+        try:
+            selected_id = self.selected_id
+            saved_transform = self.view.transform()
+            db_path = self.db.db_path
+            try:
+                new_db = ProjectDB(db_path)
+            except (sqlite3.Error, ValueError, FileNotFoundError) as exc:
+                logger.error("External reload failed (keeping current DB): %s", exc)
+                self.statusBar().showMessage(
+                    f"Project file changed externally but could not be reloaded: {exc}")
+                self._db_signature = self._db_file_signature()
+                return
+            self.db.close()
+            self.db = new_db
+            self.scene.db = self.db
+            if selected_id and self.db.get_node(selected_id) is None:
+                selected_id = None
+                self.selected_id = None
+                self.inspector_dock.hide()
+            self.refresh_all()
+            if selected_id:
+                self.select_node(selected_id)
+            # refresh_all does not touch the view transform; restore it
+            # explicitly in case a view switch fitted the scene.
+            self.view.setTransform(saved_transform)
+            self._db_signature = self._db_file_signature()
+            self.statusBar().showMessage("Project updated by AI — reloaded.")
+            logger.info("Reloaded project from disk after external change")
+        finally:
+            self._reloading = False
 
     # -- DB boundary guard (M9) ----------------------------------------------
     @contextmanager
@@ -190,7 +267,15 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.search_box)
         toolbar.addSeparator()
         for label, fn in (("Zoom -", lambda: self._zoom(0.8)), ("Zoom +", lambda: self._zoom(1.25)),
-                          ("Fit", self._fit_view)):
+                          ("Fit", self._fit_view), ("100%", self._zoom_100)):
+            btn = QPushButton(label)
+            btn.clicked.connect(fn)
+            toolbar.addWidget(btn)
+        toolbar.addSeparator()
+        # XMind-style actions: tidy the whole map, collapse/expand branches.
+        for label, fn in (("Auto Layout", self._auto_layout),
+                          ("Collapse all", self._collapse_all),
+                          ("Expand all", self._expand_all)):
             btn = QPushButton(label)
             btn.clicked.connect(fn)
             toolbar.addWidget(btn)
@@ -235,30 +320,38 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.board_widget)  # 1 = board
         self.setCentralWidget(self.stack)
 
-        # Left dock: folder tree + templates + validation
+        # Left dock: folder tree + templates + validation.
+        # Fixed narrow width (was ~530 px, a third of the window): the
+        # template buttons in one row forced the dock wide, and the
+        # validation list stole the tree's height.
         left = QDockWidget("Project", self)
+        left.setMinimumWidth(280)
+        left.setMaximumWidth(340)
         left_w = QWidget()
         left_l = QVBoxLayout(left_w)
         left_l.addWidget(QLabel("<b>Folder structure</b>"))
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
         self.tree.itemClicked.connect(self._on_tree_clicked)
-        left_l.addWidget(self.tree)
+        left_l.addWidget(self.tree, 1)
         left_l.addWidget(QLabel("<b>Add node (1 click = create)</b>"))
-        tpl_row = QHBoxLayout()
-        for t in ("Map", "Blueprint", "Widget", "GameMode", "Character", "System"):
+        tpl_grid = QGridLayout()
+        for i, t in enumerate(("Map", "Blueprint", "Widget", "GameMode", "Character", "System")):
             b = QPushButton(t)
             b.clicked.connect(lambda _c, typ=t: self.create_node_from_template(typ))
-            tpl_row.addWidget(b)
-        left_l.addLayout(tpl_row)
+            tpl_grid.addWidget(b, i // 3, i % 3)
+        left_l.addLayout(tpl_grid)
         left_l.addWidget(QLabel("<b>Validation</b>"))
         self.validation_list = QListWidget()
+        self.validation_list.setMaximumHeight(170)
         left_l.addWidget(self.validation_list)
         left.setWidget(left_w)
         self.addDockWidget(Qt.LeftDockWidgetArea, left)
 
         # Right dock: inspector (hidden until a node is selected)
         self.inspector_dock = QDockWidget("Inspector", self)
+        self.inspector_dock.setMinimumWidth(280)
+        self.inspector_dock.setMaximumWidth(360)
         insp = QWidget()
         l = QVBoxLayout(insp)
         self.f_name = QLineEdit()
@@ -368,13 +461,53 @@ class MainWindow(QMainWindow):
         self.minimap.update()
 
     def _zoom(self, factor):
+        # Clamp the zoom so nodes can never shrink to unreadable specks
+        # or blow up off-screen.
+        new_scale = self.view.transform().m11() * factor
+        if new_scale < 0.2 or new_scale > 2.0:
+            return
         self.view.scale(factor, factor)
 
+    def _zoom_100(self):
+        self.view.resetTransform()
+        self.view.centerOn(self.scene.content_rect().center())
+
     def _fit_view(self):
-        self.view.fitInView(self.scene.sceneRect(), Qt.KeepAspectRatio)
+        """Fit the *content* (node cards), capped at 100% zoom.
+
+        The old code fit the fixed 2400x1600 scene rect, which shrank
+        the 220 px nodes to ~49 px on screen and made their labels
+        unreadable — the bug in the user's screenshot.
+        """
+        rect = self.scene.content_rect()
+        if rect.isNull():
+            return
+        self.view.fitInView(rect.adjusted(-40, -40, 40, 40), Qt.KeepAspectRatio)
+        if self.view.transform().m11() > 1.0:
+            self._zoom_100()
+
+    def _auto_layout(self):
+        """XMind tree layout, applied to the stored positions."""
+        with self._db_guard("Auto Layout"):
+            self.scene.apply_tree_layout(persist=True)
+            self.scene.refresh()
+            self._refresh_tree()
+            self._fit_view()
+            self.statusBar().showMessage("Auto Layout applied — Game in the centre, branches left and right.")
+
+    def _collapse_all(self):
+        self.scene.collapse_all()
+        self._fit_view()
+
+    def _expand_all(self):
+        self.scene.expand_all()
+        self._fit_view()
 
     # -- refresh ------------------------------------------------------------------
     def refresh_all(self):
+        # NOTE: refresh must NOT reset the view mode or the zoom — the old
+        # code called set_view("graph") here, so every save re-fit the
+        # whole scene and threw away the user's zoom/pan.
         try:
             self.scene.refresh()
             self._refresh_tree()
@@ -385,7 +518,11 @@ class MainWindow(QMainWindow):
             logger.error("refresh_all failed: %s", exc, exc_info=True)
             self.statusBar().showMessage(f"Database error while refreshing: {exc}")
             return
-        self.set_view("graph")
+        self.minimap.update()
+        # Our own writes changed the file too — record the new signature
+        # so the external-change watcher does not reload right after them.
+        if hasattr(self, "_db_signature"):
+            self._db_signature = self._db_file_signature()
 
     def _refresh_tree(self):
         self.tree.clear()
@@ -396,6 +533,12 @@ class MainWindow(QMainWindow):
                 item = QTreeWidgetItem(parent, [key])
                 if isinstance(val, dict) and "__node__" in val:
                     item.setText(0, f"{key}  ({val['__type__']})")
+                    # Full name as tooltip — the 280 px dock elides long names.
+                    item.setToolTip(0, f"{val['__node__']} ({val['__type__']})")
+                    # Store the node id — never parse the label back.
+                    node = self.db.get_node_by_name(val["__node__"])
+                    if node:
+                        item.setData(0, Qt.UserRole, node.id)
                 elif isinstance(val, dict):
                     add_branch(item, val)
 
@@ -450,9 +593,15 @@ class MainWindow(QMainWindow):
             while self.db.get_node_by_name(name):
                 name = f"{base}{i}"
                 i += 1
+            # Place the new node at the centre of the visible view, not
+            # at (0,0) where every 1-click create used to stack on top
+            # of the others.
+            centre = self.view.mapToScene(self.view.viewport().rect().center())
+            n = len(self.db.list_nodes())
             node = Node(name=name, type=node_type, path=path, status=status,
                         purpose=f"New {node_type} — edit me in the Inspector",
-                        x=0.0, y=0.0)
+                        x=float(centre.x()) - 110 + (n % 5) * 24,
+                        y=float(centre.y()) - 44 + (n % 5) * 24)
             self.db.add_node(node)
             self.refresh_all()
             self.select_node(node.id)
@@ -491,11 +640,14 @@ class MainWindow(QMainWindow):
         self.select_node(value)
 
     def _on_tree_clicked(self, item, _col):
-        # Tree items show "Name (Type)"; find the node by the name part.
-        text = item.text(0).split("  (")[0]
-        node = self.db.get_node_by_name(text)
+        # Node id stored in UserRole by _refresh_tree — never parse the label.
+        node_id = item.data(0, Qt.UserRole)
+        node = self.db.get_node(node_id) if node_id else None
+        if node is None:
+            # Folder row: fall back to the name before "  (Type)".
+            node = self.db.get_node_by_name(item.text(0).split("  (")[0])
         if node:
-            self.select_node(node.id)
+            self.select_node(node.id, center=True)
 
     def _on_card_moved(self, node_id, new_status):
         with self._db_guard("Move card"):
@@ -505,7 +657,7 @@ class MainWindow(QMainWindow):
                 self.db.update_node(node)
                 self.refresh_all()
 
-    def select_node(self, node_id):
+    def select_node(self, node_id, center=False):
         self.selected_id = node_id
         node = self.db.get_node(node_id) if node_id else None
         if not node:
@@ -523,12 +675,14 @@ class MainWindow(QMainWindow):
         self._building_inspector = False
         self._refresh_connect_targets()
         self.inspector_dock.show()
-        # Highlight on canvas
+        # Highlight on canvas. Only re-centre when the selection came
+        # from the tree/search — a canvas click must not yank the view.
         item = self.scene.node_items.get(node_id)
         if item:
             self.scene.clearSelection()
             item.setSelected(True)
-            self.view.centerOn(item)
+            if center:
+                self.view.centerOn(item)
 
     def _schedule_inspector_save(self):
         """M5: debounce inspector QTextEdit autosave (~500 ms)."""
@@ -635,7 +789,7 @@ class MainWindow(QMainWindow):
             return
         node = hits[0]
         self.set_view("graph")
-        self.select_node(node.id)
+        self.select_node(node.id, center=True)
         self.statusBar().showMessage(f"Found: {node.name} ({node.type})")
 
     # -- file actions ---------------------------------------------------------------

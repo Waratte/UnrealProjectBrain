@@ -173,6 +173,35 @@ bundle the icon files as data and both set `icon='assets/icon.ico'`
 for their exe, so the GUI exe and the MCP exe show the icon in
 Explorer; see `tests/test_icon.py`.
 
+## Responsive layout
+
+The whole window adapts when resized (minimum size 760×540):
+
+- **Docks:** the Project dock and the Inspector take a proportional
+  share of the window width (22% / 24%, clamped to 220–340 px and
+  240–360 px), so the canvas gets the rest. Dragging a dock border by
+  hand is respected — the proportional sizing only runs when the
+  window width itself changes.
+- **Canvas:** while the graph is in fit mode, a resize re-fits it
+  (debounced ~150 ms, so dragging an edge does not thrash layout):
+  the full graph stays visible at small sizes and the canvas fills
+  the space at large sizes. Zoom is capped at 100% on fit, so nodes
+  stay 220×88 and readable. A manually zoomed/panned view is never
+  yanked back by a resize.
+- **Toolbar:** the buttons live in a horizontally scrolling row, so
+  at narrow widths they scroll instead of being clipped.
+- **Inspector:** scrolls vertically, so its bottom buttons (Save now,
+  Delete node) stay reachable at small heights; fields stretch to
+  the panel width.
+- **Board:** each column keeps a 150 px minimum width and the board
+  scrolls horizontally instead of crushing the columns.
+- **Minimap:** scales with the canvas viewport (~18% of its width,
+  120–220 px) instead of a fixed 200×140.
+
+See `tests/test_responsive.py` (10 tests: viewport growth, graph
+visibility, inspector/toolbar/board scrolling, rapid resizes,
+manual-zoom preservation, minimap and dock scaling).
+
 ## Security fixes in v2
 
 See `tests/test_security_fixes.py` — every fix below has a regression test.
@@ -310,6 +339,10 @@ QT_QPA_PLATFORM=offscreen python tests/test_gui_offscreen.py
 # App icon tests — icon.png 512x512, icon.ico sizes, get_icon_path(),
 # MainWindow window icon (needs PySide6 + Pillow, offscreen):
 QT_QPA_PLATFORM=offscreen python -m pytest tests/test_icon.py -v
+# Responsive layout tests — viewport growth, graph visibility,
+# inspector/toolbar/board scrolling, rapid resizes, manual-zoom
+# preservation, minimap + dock scaling (needs PySide6, offscreen):
+QT_QPA_PLATFORM=offscreen python -m pytest tests/test_responsive.py -v
 # Drag-to-connect + minimap (needs PySide6, offscreen):
 QT_QPA_PLATFORM=offscreen python tests/test_canvas_features.py
 # XMind layout + UI/UX regressions (needs PySide6, offscreen):
@@ -366,6 +399,7 @@ Produces `dist\UnrealProjectBrain.exe` (GUI, windowed) and
 | `tests/test_db_and_mcp.py` | DB + MCP tests (no GUI, no transport needed) |
 | `tests/test_security_fixes.py` | v2 security-fix regression tests (H1-H6, M1-M6, M8-M10, M11, M7) |
 | `tests/test_gui_offscreen.py` | GUI offscreen smoke test |
+| `tests/test_responsive.py` | Responsive layout tests (offscreen) |
 | `tests/test_canvas_features.py` | Drag-to-connect + minimap tests (offscreen) |
 | `tests/test_xmind_layout.py` | XMind layout + UI/UX regressions (offscreen) |
 | `tests/test_http_live.py` | Live HTTP/SSE test (real server subprocess + real client) |

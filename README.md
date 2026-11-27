@@ -219,7 +219,7 @@ arrows still move the text cursor).
 | Enter | Edit the selected node's title in the Inspector |
 | Delete | Delete the selected node (asks first, Ctrl+Z undoes it) |
 | Esc | Clear the selection (in the search box: close search, back to canvas) |
-| Space + drag | Pan the canvas (or middle-mouse drag) |
+| Space + drag | Pan the canvas freely in any direction (or middle-mouse drag) |
 | Ctrl + mouse wheel | Zoom around the cursor (plain wheel scrolls) |
 | + / - | Zoom in / out |
 | 0 | Fit the whole graph |
@@ -244,6 +244,14 @@ and survives refresh, window resize, collapse/expand and reopening
 the project. The tidy tree layout is only the default: dragging a
 node marks it as hand-placed, and only the explicit **Auto Layout**
 button puts it back on the tree. See `tests/test_free_drag.py`.
+
+**Free panning:** hold the middle mouse button (or Space) and drag —
+the canvas pans freely in any direction, at any zoom, in both views,
+with the content following the cursor. The pan is clamped to about
+one viewport past the content, so you can never get lost in empty
+void, and the minimap viewport rectangle follows live. It works even
+when the drag starts on top of a node (the press never selects or
+moves the node). See `tests/test_pan.py`.
 
 See `tests/test_navigation.py` (19 tests: arrow parent/child/sibling
 moves, Tab child, Enter edit, Delete, Esc, Ctrl+wheel, +/-/0,
@@ -400,6 +408,10 @@ QT_QPA_PLATFORM=offscreen python -m pytest tests/test_navigation.py -v
 # connected, positions survive refresh/resize/reload, Auto Layout
 # resets, old DBs migrate (needs PySide6, offscreen):
 QT_QPA_PLATFORM=offscreen python -m pytest tests/test_free_drag.py -v
+# Free 2D canvas panning — middle-drag and Space+drag pan in both
+# axes at any zoom, both views, nodes/edges untouched, minimap
+# follows, pan clamped to content (needs PySide6, offscreen):
+QT_QPA_PLATFORM=offscreen python -m pytest tests/test_pan.py -v
 # Drag-to-connect + minimap (needs PySide6, offscreen):
 QT_QPA_PLATFORM=offscreen python tests/test_canvas_features.py
 # XMind layout + UI/UX regressions (needs PySide6, offscreen):
@@ -459,6 +471,7 @@ Produces `dist\UnrealProjectBrain.exe` (GUI, windowed) and
 | `tests/test_responsive.py` | Responsive layout tests (offscreen) |
 | `tests/test_navigation.py` | XMind-style navigation tests (offscreen) |
 | `tests/test_free_drag.py` | Free 2D node dragging tests (offscreen) |
+| `tests/test_pan.py` | Free 2D canvas panning tests (offscreen) |
 | `tests/test_canvas_features.py` | Drag-to-connect + minimap tests (offscreen) |
 | `tests/test_xmind_layout.py` | XMind layout + UI/UX regressions (offscreen) |
 | `tests/test_http_live.py` | Live HTTP/SSE test (real server subprocess + real client) |

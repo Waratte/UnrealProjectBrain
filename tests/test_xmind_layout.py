@@ -56,12 +56,24 @@ def run():
     print("labels: every node card keeps its title + type/status text alive")
 
     # 2. Fit is to the content, not the old fixed scene rect: nodes must
-    #    render at a readable size on a 1600x1000 window.
+    #    render at a readable size on a 1600x1000 window. The scene rect
+    #    is content + viewport-sized pan margins (GraphScene._pan_margins:
+    #    ~1 viewport on each side, so middle-drag/Space+drag can pan in
+    #    both axes at any zoom), so it IS larger than the content — but
+    #    it must stay derived from the content, never a huge fixed
+    #    canvas like the old 2400x1600. The fit scale and node width
+    #    above are the real guards for the tiny-nodes bug.
     scale = w.view.transform().m11()
     assert scale >= 0.7, f"fit scale too small: {scale}"
     assert NODE_W * scale >= 140, f"node on-screen width {NODE_W * scale:.0f}px"
     sr = w.scene.sceneRect()
-    assert sr.width() < 2500 and sr.height() < 2000, f"scene rect still huge: {sr}"
+    cr = w.scene.content_rect()
+    vp = w.view.viewport().size()
+    assert sr.contains(cr), f"scene rect {sr} does not contain content {cr}"
+    assert sr.width() < cr.width() + 2 * vp.width() / scale + 100, \
+        f"scene rect too wide: {sr}"
+    assert sr.height() < cr.height() + 2 * vp.height() / scale + 100, \
+        f"scene rect too tall: {sr}"
     print(f"fit: scale={scale:.2f}, node on-screen width={NODE_W * scale:.0f}px, "
           f"scene rect {sr.width():.0f}x{sr.height():.0f}")
 

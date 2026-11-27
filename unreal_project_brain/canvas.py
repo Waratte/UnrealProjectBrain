@@ -238,6 +238,47 @@ class GraphScene(QGraphicsScene):
             rect = r if rect is None else rect.united(r)
         return rect if rect is not None else QRectF(-200, -150, 400, 300)
 
+    def _pan_margins(self):
+        """Pan margins in scene units — one viewport on each side.
+
+        Scrollbar ranges are (scene size - viewport size), so a scene
+        rect only 160/120 px larger than the content gives a ZERO
+        vertical range whenever the content is shorter than the
+        viewport (the seed project is wide but short) — which is why
+        middle-drag and Space+drag used to pan in X only: the
+        scrollbar-based pan had nowhere to go in Y. Margins of one
+        viewport (in scene units, so they stay right at any zoom)
+        give a non-zero range in both axes; the fixed 160/120 px stay
+        as a minimum for tiny viewports. The pan is still clamped —
+        the user can only ever go ~1 viewport past the content, never
+        into empty void.
+        """
+        mx, my = 160.0, 120.0
+        try:
+            views = self.views()
+            if views:
+                view = views[0]
+                vp = view.viewport().size()
+                scale = view.transform().m11()
+                if scale > 0 and vp.width() > 0 and vp.height() > 0:
+                    mx = max(mx, vp.width() / scale)
+                    my = max(my, vp.height() / scale)
+        except Exception:
+            pass
+        return mx, my
+
+    def _update_scene_rect(self):
+        """Scene rect = content + pan margins (see _pan_margins).
+
+        Best-effort: a failure here must never break a refresh or a
+        drag, so it swallows errors and leaves the old rect in place.
+        """
+        try:
+            mx, my = self._pan_margins()
+            self.setSceneRect(self.content_rect().adjusted(-mx, -my, mx, my))
+        except Exception:
+            pass
+
     # -- tree (XMind logic chart) -------------------------------------------
     def build_tree(self, nodes):
         """BFS tree from the Game node over undirected edges.
@@ -447,8 +488,7 @@ class GraphScene(QGraphicsScene):
             self.addItem(bg)
             self.addItem(label)
             self.edge_items.append(ei)
-        rect = self.content_rect().adjusted(-160, -120, 160, 120)
-        self.setSceneRect(rect)
+        self._update_scene_rect()
         if self.on_scene_changed:
             self.on_scene_changed()
 
@@ -536,11 +576,10 @@ class GraphScene(QGraphicsScene):
             ei.update_pos()
         # Free dragging must work in every direction: grow the scene
         # rect as a node moves outward, or the view could not scroll to
-        # a node dragged past the previous content bounds.
-        try:
-            self.setSceneRect(self.content_rect().adjusted(-160, -120, 160, 120))
-        except Exception:
-            pass
+        # a node dragged past the previous content bounds. The margins
+        # are viewport-sized (see _pan_margins), so the pan range stays
+        # usable in both axes at any zoom.
+        self._update_scene_rect()
         if self.on_scene_changed:
             self.on_scene_changed()
         self._move_commit_timer.start()
@@ -631,8 +670,9 @@ class GraphView(QGraphicsView):
         self.on_fit = None
         self.on_zoom_to_selection = None
         self._space_pan = False
+        self._space_dragging = False
         self._mid_pan = False
-        self._mid_last = None
+        self._pan_last = None
 
     def _call(self, name, *args):
         cb = getattr(self, name, None)
@@ -648,14 +688,47 @@ class GraphView(QGraphicsView):
             return True
         return super().event(event)
 
+    def _pan_by(self, delta):
+        """Scroll the view by a viewport-pixel delta (grab-and-drag).
+
+        Shared by middle-drag and Space+drag: the content follows the
+        cursor, so the scrollbar values move against the drag. This is
+        scrollbar-based, so it only works because the scene rect
+        carries viewport-sized margins (see _pan_margins) — without
+        them one axis would have a zero range and not move.
+        """
+        self.horizontalScrollBar().setValue(
+            self.horizontalScrollBar().value() - delta.x())
+        self.verticalScrollBar().setValue(
+            self.verticalScrollBar().value() - delta.y())
+
+    def resizeEvent(self, event):
+        # The pan margins are viewport-sized (scene._pan_margins), so a
+        # resize changes them: refresh them here, before the debounced
+        # MainWindow refit runs, so the pan range is never stale.
+        super().resizeEvent(event)
+        try:
+            self.scene()._update_scene_rect()
+        except Exception:
+            pass
+
     # -- keyboard -------------------------------------------------------------
     def keyPressEvent(self, event):
         key = event.key()
         if key == Qt.Key_Space and not event.isAutoRepeat():
-            # Space+drag pans (Figma/XMind style): left-drag becomes a
-            # hand pan until Space is released.
+            # Space+drag pans (Figma/XMind style). The pan is handled
+            # manually in mousePress/Move/Release below, exactly like
+            # middle-drag — NOT via Qt's ScrollHandDrag mode: in that
+            # mode a press on a node still reaches the scene, selects
+            # the node (popping the Inspector and shrinking the
+            # viewport) and grabs it, so the drag pans nothing.
             self._space_pan = True
-            self.setDragMode(QGraphicsView.ScrollHandDrag)
+            # Fresh pan range for this gesture (a zoom/resize since the
+            # last one changes the viewport-sized margins).
+            try:
+                self.scene()._update_scene_rect()
+            except Exception:
+                pass
             event.accept()
             return
         if key in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down):
@@ -701,17 +774,21 @@ class GraphView(QGraphicsView):
     def keyReleaseEvent(self, event):
         if event.key() == Qt.Key_Space and not event.isAutoRepeat() and self._space_pan:
             self._space_pan = False
-            self.setDragMode(QGraphicsView.RubberBandDrag)
+            # A drag already in progress keeps panning until the mouse
+            # is released (Figma-style); only a NEW press needs Space.
             event.accept()
             return
         super().keyReleaseEvent(event)
 
     def focusOutEvent(self, event):
         # Space released outside the view (or focus moved away) must
-        # never leave the view stuck in hand-pan mode.
-        if self._space_pan:
+        # never leave a half-started pan behind.
+        if self._space_pan or self._space_dragging:
             self._space_pan = False
-            self.setDragMode(QGraphicsView.RubberBandDrag)
+            self._space_dragging = False
+            self._pan_last = None
+            if not self._mid_pan:
+                self.unsetCursor()
         super().focusOutEvent(event)
 
     # -- wheel zoom -----------------------------------------------------------
@@ -732,21 +809,37 @@ class GraphView(QGraphicsView):
     # -- middle-mouse pan -----------------------------------------------------
     def mousePressEvent(self, event):
         if event.button() == Qt.MiddleButton:
+            # Fresh pan range for this gesture: the margins are
+            # viewport-sized, so a zoom/resize since the last pan
+            # changes them — without this, a vertical drag after
+            # zooming in would hit a zero scrollbar range and not move.
+            try:
+                self.scene()._update_scene_rect()
+            except Exception:
+                pass
             self._mid_pan = True
-            self._mid_last = event.position().toPoint()
+            self._pan_last = event.position().toPoint()
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+        if event.button() == Qt.LeftButton and self._space_pan:
+            # Space+drag starts here (handled manually, like
+            # middle-drag): the press must NOT reach the scene, or it
+            # would select/drag the node under the cursor instead of
+            # panning — and popping the Inspector would shrink the
+            # viewport mid-gesture.
+            self._space_dragging = True
+            self._pan_last = event.position().toPoint()
             self.setCursor(Qt.ClosedHandCursor)
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self._mid_pan and self._mid_last is not None:
-            delta = event.position().toPoint() - self._mid_last
-            self._mid_last = event.position().toPoint()
-            self.horizontalScrollBar().setValue(
-                self.horizontalScrollBar().value() - delta.x())
-            self.verticalScrollBar().setValue(
-                self.verticalScrollBar().value() - delta.y())
+        if (self._mid_pan or self._space_dragging) and self._pan_last is not None:
+            delta = event.position().toPoint() - self._pan_last
+            self._pan_last = event.position().toPoint()
+            self._pan_by(delta)
             event.accept()
             return
         super().mouseMoveEvent(event)
@@ -754,8 +847,18 @@ class GraphView(QGraphicsView):
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MiddleButton and self._mid_pan:
             self._mid_pan = False
-            self._mid_last = None
-            self.unsetCursor()
+            if not self._space_dragging:
+                self._pan_last = None
+            if not self._space_dragging:
+                self.unsetCursor()
+            event.accept()
+            return
+        if event.button() == Qt.LeftButton and self._space_dragging:
+            self._space_dragging = False
+            if not self._mid_pan:
+                self._pan_last = None
+            if not self._mid_pan:
+                self.unsetCursor()
             event.accept()
             return
         super().mouseReleaseEvent(event)

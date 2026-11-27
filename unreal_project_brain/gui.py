@@ -695,6 +695,10 @@ class MainWindow(QMainWindow):
         if new_scale < 0.2 or new_scale > 2.0:
             return
         self.view.scale(factor, factor)
+        # The pan margins are viewport-sized (scene._pan_margins), so a
+        # zoom changes them — refresh them now, or the next middle-drag
+        # could hit a stale zero scrollbar range in one axis.
+        self.scene._update_scene_rect()
         # Zoom buttons/keys/wheel are canvas actions: keep keyboard
         # focus on the canvas so arrows/Tab keep working afterwards.
         self.view.setFocus()
@@ -702,6 +706,10 @@ class MainWindow(QMainWindow):
     def _zoom_100(self, set_focus=False):
         self._fit_mode = False
         self.view.resetTransform()
+        # Margins before centerOn: the new scale changes the
+        # viewport-sized margins, and centerOn clamps to the ranges
+        # they give — stale margins would stop it centring.
+        self.scene._update_scene_rect()
         self.view.centerOn(self.scene.content_rect().center())
         # Only the toolbar button passes set_focus=True: _fit_view also
         # calls this, and a debounced resize must never steal focus
@@ -720,6 +728,9 @@ class MainWindow(QMainWindow):
         if rect.isNull():
             return
         self.view.fitInView(rect.adjusted(-40, -40, 40, 40), Qt.KeepAspectRatio)
+        # Margins after the new scale (see _zoom): fit changes the
+        # transform, so the viewport-sized pan margins change too.
+        self.scene._update_scene_rect()
         if self.view.transform().m11() > 1.0:
             self._zoom_100()
         # Set AFTER _zoom_100: it clears fit mode (it is also the manual
@@ -853,6 +864,9 @@ class MainWindow(QMainWindow):
             self.view.resetTransform()
             self.view.scale(clamped, clamped)
             self.view.centerOn(item)
+        # fitInView/scale changed the transform, so the viewport-sized
+        # pan margins changed too (see _zoom).
+        self.scene._update_scene_rect()
         self.view.setFocus()
 
     def _show_shortcuts(self):

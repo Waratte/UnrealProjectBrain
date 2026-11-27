@@ -50,6 +50,11 @@ class Node:
     extra: dict = field(default_factory=dict)  # type-specific fields, JSON in DB
     x: float = 0.0
     y: float = 0.0
+    # Free dragging: True once the user has dragged this node by hand.
+    # The Mind Map tree layout only positions nodes with pos_manual
+    # False; a manual node keeps its stored x/y across every refresh,
+    # resize and reload. Auto Layout (explicit) clears the flag.
+    pos_manual: bool = False
     created_at: str = field(default_factory=now_iso)
 
     def to_dict(self) -> dict:
@@ -69,6 +74,9 @@ class Node:
             status=row["status"], tags=row["tags"] or "", notes=row["notes"] or "",
             purpose=row["purpose"] or "", extra=extra_dict,
             x=float(row["x"] or 0.0), y=float(row["y"] or 0.0),
+            # Old DBs predate the column; the migration in db.init_db
+            # adds it on open, but from_row must not crash without it.
+            pos_manual=bool(row["pos_manual"]) if "pos_manual" in row.keys() else False,
             created_at=row["created_at"] or "",
         )
 

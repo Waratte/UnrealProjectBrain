@@ -236,6 +236,15 @@ Navigation works in Mind Map and Node Graph alike (it follows the
 logical tree, not the screen geometry). A manual zoom or pan leaves
 fit mode, so a later window resize never yanks the view back.
 
+**Free dragging:** drag any node with the mouse and it follows the
+cursor in any direction — up, down, left, right, diagonal — in both
+views, with its edges staying connected live during the drag. The
+position is saved to the database the moment you release the mouse
+and survives refresh, window resize, collapse/expand and reopening
+the project. The tidy tree layout is only the default: dragging a
+node marks it as hand-placed, and only the explicit **Auto Layout**
+button puts it back on the tree. See `tests/test_free_drag.py`.
+
 See `tests/test_navigation.py` (19 tests: arrow parent/child/sibling
 moves, Tab child, Enter edit, Delete, Esc, Ctrl+wheel, +/-/0,
 Space+drag, middle-drag, zoom-to-selection, minimap click, tree
@@ -387,6 +396,10 @@ QT_QPA_PLATFORM=offscreen python -m pytest tests/test_responsive.py -v
 # middle-drag, zoom-to-selection, minimap click, tree double-click,
 # search cycling (needs PySide6, offscreen):
 QT_QPA_PLATFORM=offscreen python -m pytest tests/test_navigation.py -v
+# Free 2D node dragging — diagonal drags in both views, edges stay
+# connected, positions survive refresh/resize/reload, Auto Layout
+# resets, old DBs migrate (needs PySide6, offscreen):
+QT_QPA_PLATFORM=offscreen python -m pytest tests/test_free_drag.py -v
 # Drag-to-connect + minimap (needs PySide6, offscreen):
 QT_QPA_PLATFORM=offscreen python tests/test_canvas_features.py
 # XMind layout + UI/UX regressions (needs PySide6, offscreen):
@@ -445,6 +458,7 @@ Produces `dist\UnrealProjectBrain.exe` (GUI, windowed) and
 | `tests/test_gui_offscreen.py` | GUI offscreen smoke test |
 | `tests/test_responsive.py` | Responsive layout tests (offscreen) |
 | `tests/test_navigation.py` | XMind-style navigation tests (offscreen) |
+| `tests/test_free_drag.py` | Free 2D node dragging tests (offscreen) |
 | `tests/test_canvas_features.py` | Drag-to-connect + minimap tests (offscreen) |
 | `tests/test_xmind_layout.py` | XMind layout + UI/UX regressions (offscreen) |
 | `tests/test_http_live.py` | Live HTTP/SSE test (real server subprocess + real client) |

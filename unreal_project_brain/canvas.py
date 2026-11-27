@@ -345,19 +345,32 @@ class GraphScene(QGraphicsScene):
                 positions[n.id] = (left + i * (NODE_W + 40), bottom + 110)
         return [(by_id[nid], x, y) for nid, (x, y) in positions.items()]
 
-    def apply_tree_layout(self, persist: bool = False):
+    def apply_tree_layout(self, persist: bool = False, only_ids=None,
+                          clear_manual: bool = True):
         """Apply the XMind tree layout; persist positions to the DB if asked
-        (Auto Layout button). Returns the number of nodes laid out."""
+        (Auto Layout button). Returns the number of nodes laid out.
+
+        only_ids restricts the layout to those nodes (used by the
+        graph-mode de-overlap, which must not move hand-placed nodes).
+        clear_manual resets the free-drag flag: Auto Layout is the one
+        explicit action that takes manual positions back to the tree.
+        """
         nodes = self.db.list_nodes()
         placed = self.layout_tree(nodes)
+        count = 0
         for node, x, y in placed:
+            if only_ids is not None and node.id not in only_ids:
+                continue
             node.x, node.y = float(x), float(y)
+            if clear_manual:
+                node.pos_manual = False
             if persist:
                 try:
                     self.db.update_node(node)
                 except Exception:
                     pass
-        return len(placed)
+            count += 1
+        return count
 
     def toggle_collapse(self, node_id: str) -> bool:
         """Collapse/expand a branch in Mind Map view. Returns new state."""
@@ -392,16 +405,27 @@ class GraphScene(QGraphicsScene):
             placed = self.layout_tree(nodes)
             visible_ids = {n.id for n, _x, _y in placed}
             for node, x, y in placed:
-                node.x, node.y = float(x), float(y)
+                # Free dragging: the tree layout is only the *default*.
+                # A node the user dragged by hand (pos_manual) keeps its
+                # stored x/y — the layout must never silently snap it
+                # back on refresh, collapse/expand, or reload.
+                if not node.pos_manual:
+                    node.x, node.y = float(x), float(y)
             nodes = [n for n in nodes if n.id in visible_ids]
         elif nodes:
             # Graph mode: de-overlap degenerate stored positions (several
             # nodes stacked on the same spot, e.g. all created at 0,0).
+            # Hand-placed nodes are exempt — stacking them was the
+            # user's choice, so only auto nodes are re-laid out.
             spots: dict[tuple, list] = defaultdict(list)
             for n in nodes:
                 spots[(round(n.x), round(n.y))].append(n)
-            if any(len(v) > 1 for v in spots.values()):
-                self.apply_tree_layout(persist=True)
+            stacked_auto = [n for v in spots.values() if len(v) > 1
+                            for n in v if not n.pos_manual]
+            if stacked_auto:
+                self.apply_tree_layout(persist=True,
+                                       only_ids={n.id for n in stacked_auto},
+                                       clear_manual=False)
                 nodes = self.db.list_nodes()
         for node in nodes:
             item = NodeItem(node, self)
@@ -510,6 +534,13 @@ class GraphScene(QGraphicsScene):
     def on_node_moved(self, node_id, x, y):
         for ei in self.edge_items:
             ei.update_pos()
+        # Free dragging must work in every direction: grow the scene
+        # rect as a node moves outward, or the view could not scroll to
+        # a node dragged past the previous content bounds.
+        try:
+            self.setSceneRect(self.content_rect().adjusted(-160, -120, 160, 120))
+        except Exception:
+            pass
         if self.on_scene_changed:
             self.on_scene_changed()
         self._move_commit_timer.start()

@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     extra TEXT NOT NULL DEFAULT '{}',
     x REAL NOT NULL DEFAULT 0,
     y REAL NOT NULL DEFAULT 0,
+    pos_manual INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS edges (
@@ -330,6 +331,7 @@ class ProjectDB:
     def init_db(self):
         self.conn.executescript(SCHEMA)
         self._migrate_edges_fk()
+        self._migrate_pos_manual()
         for key, value in DEFAULT_SETTINGS.items():
             self.conn.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (key, value))
@@ -371,6 +373,20 @@ class ProjectDB:
             # checks endpoints in Python.
             logger.warning("Edges FK migration failed, keeping old schema: %s", exc)
 
+    def _migrate_pos_manual(self):
+        """Add pos_manual to nodes for DBs created before free dragging.
+
+        Old nodes get 0 (not manually placed), so they keep falling
+        back to the tidy tree layout in Mind Map view.
+        """
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(nodes)")}
+        if "pos_manual" in cols:
+            return
+        logger.info("Migrating nodes table to add pos_manual")
+        self.conn.execute(
+            "ALTER TABLE nodes ADD COLUMN pos_manual INTEGER NOT NULL DEFAULT 0")
+        self.conn.commit()
+
     def get_setting(self, key: str, default: str = "") -> str:
         row = self.conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
         return row["value"] if row else default
@@ -392,11 +408,11 @@ class ProjectDB:
             raise ValueError("Node name must not be empty")
         node.path = normalize_node_path(node.path, node.type)
         self._write(
-            "INSERT INTO nodes(id,name,type,path,status,tags,notes,purpose,extra,x,y,created_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO nodes(id,name,type,path,status,tags,notes,purpose,extra,x,y,pos_manual,created_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (node.id, node.name, node.type, node.path, node.status, node.tags,
              node.notes, node.purpose, json.dumps(node.extra or {}),
-             node.x, node.y, node.created_at))
+             node.x, node.y, 1 if node.pos_manual else 0, node.created_at))
         return node
 
     def update_node(self, node: Node) -> Node:
@@ -407,10 +423,10 @@ class ProjectDB:
         node.path = normalize_node_path(node.path, node.type)
         self._write(
             "UPDATE nodes SET name=?,type=?,path=?,status=?,tags=?,notes=?,purpose=?,"
-            "extra=?,x=?,y=? WHERE id=?",
+            "extra=?,x=?,y=?,pos_manual=? WHERE id=?",
             (node.name, node.type, node.path, node.status, node.tags,
              node.notes, node.purpose, json.dumps(node.extra or {}),
-             node.x, node.y, node.id))
+             node.x, node.y, 1 if node.pos_manual else 0, node.id))
         return node
 
     def delete_node(self, node_id: str):

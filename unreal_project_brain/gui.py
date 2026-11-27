@@ -79,6 +79,8 @@ Search:
   Esc  close the search and return to the canvas
 
 Mouse:
+  Drag a node  move it freely in any direction (its position is
+    saved; only Auto Layout puts it back on the tree)
   Click a node in the Project tree  centre it on the canvas
   Click / drag the minimap  jump the main view to that area
   Double-click a branch  collapse / expand it (Mind Map)
@@ -726,13 +728,18 @@ class MainWindow(QMainWindow):
         self._fit_mode = True
 
     def _auto_layout(self):
-        """XMind tree layout, applied to the stored positions."""
+        """XMind tree layout, applied to the stored positions.
+
+        Explicit action: it also clears every node's free-drag flag,
+        so manually placed nodes return to the tree. Plain refreshes,
+        resizes and reloads never do this.
+        """
         with self._db_guard("Auto Layout"):
             self.scene.apply_tree_layout(persist=True)
             self.scene.refresh()
             self._refresh_tree()
             self._fit_view()
-            self.statusBar().showMessage("Auto Layout applied — Game in the centre, branches left and right.")
+            self.statusBar().showMessage("Auto Layout applied — Game in the centre, branches left and right. Manual node positions were reset.")
 
     def _collapse_all(self):
         self.scene.collapse_all()
@@ -971,7 +978,11 @@ class MainWindow(QMainWindow):
         with self._db_guard("Save node position"):
             node = self.db.get_node(node_id)
             if node:
+                # Free dragging: a hand-dragged node becomes manual, so
+                # the Mind Map tree layout never snaps it back on the
+                # next refresh. Only Auto Layout clears this flag.
                 node.x, node.y = float(x), float(y)
+                node.pos_manual = True
                 self.db.update_node(node)
 
     def _on_canvas_selected(self, value):

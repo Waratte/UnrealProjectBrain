@@ -35,14 +35,14 @@ from __future__ import annotations
 import math
 from collections import defaultdict, deque
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QFontMetricsF, QPainterPath, QPen,
 )
 from PySide6.QtWidgets import (
     QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem,
     QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene,
-    QGraphicsSimpleTextItem,
+    QGraphicsSimpleTextItem, QGraphicsView,
 )
 
 from .models import NODE_COLORS, Edge
@@ -569,3 +569,162 @@ class GraphScene(QGraphicsScene):
             return
         super().mouseReleaseEvent(event)
         self.commit_pending_moves()
+
+
+class GraphView(QGraphicsView):
+    """Canvas view with XMind-style keyboard/mouse navigation.
+
+    Callbacks are plain attributes set by gui.py (same pattern as
+    GraphScene): on_navigate(direction), on_create_child(),
+    on_edit_title(), on_delete_selected(), on_clear_selection(),
+    on_zoom_factor(factor), on_fit(), on_zoom_to_selection().
+    Everything here only fires when the canvas itself has keyboard
+    focus, so typing in the search box or the Inspector is unaffected
+    (Delete in a text field still deletes a character, arrows still
+    move the text cursor).
+    """
+
+    def __init__(self, scene, parent=None):
+        super().__init__(scene, parent)
+        # ClickFocus, not StrongFocus: Qt intercepts Tab for focus
+        # traversal on widgets with TabFocus, so Tab would move the
+        # focus instead of reaching keyPressEvent (where Tab creates a
+        # child). Clicking the canvas or setFocus() still focuses it.
+        self.setFocusPolicy(Qt.ClickFocus)
+        self.on_navigate = None
+        self.on_create_child = None
+        self.on_edit_title = None
+        self.on_delete_selected = None
+        self.on_clear_selection = None
+        self.on_zoom_factor = None
+        self.on_fit = None
+        self.on_zoom_to_selection = None
+        self._space_pan = False
+        self._mid_pan = False
+        self._mid_last = None
+
+    def _call(self, name, *args):
+        cb = getattr(self, name, None)
+        if cb is not None:
+            cb(*args)
+
+    def event(self, event):
+        # Qt intercepts Tab for focus traversal inside QWidget::event(),
+        # so a Tab press never reaches keyPressEvent — catch it here
+        # first and route it to the same handler as the other keys.
+        if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Tab:
+            self.keyPressEvent(event)
+            return True
+        return super().event(event)
+
+    # -- keyboard -------------------------------------------------------------
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key_Space and not event.isAutoRepeat():
+            # Space+drag pans (Figma/XMind style): left-drag becomes a
+            # hand pan until Space is released.
+            self._space_pan = True
+            self.setDragMode(QGraphicsView.ScrollHandDrag)
+            event.accept()
+            return
+        if key in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down):
+            self._call("on_navigate", {
+                Qt.Key_Left: "left", Qt.Key_Right: "right",
+                Qt.Key_Up: "up", Qt.Key_Down: "down"}[key])
+            event.accept()
+            return
+        if key == Qt.Key_Tab:
+            self._call("on_create_child")
+            event.accept()
+            return
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            self._call("on_edit_title")
+            event.accept()
+            return
+        if key == Qt.Key_Delete:
+            self._call("on_delete_selected")
+            event.accept()
+            return
+        if key == Qt.Key_Escape:
+            self._call("on_clear_selection")
+            event.accept()
+            return
+        if key in (Qt.Key_Plus, Qt.Key_Equal):
+            self._call("on_zoom_factor", 1.25)
+            event.accept()
+            return
+        if key == Qt.Key_Minus:
+            self._call("on_zoom_factor", 0.8)
+            event.accept()
+            return
+        if key == Qt.Key_0:
+            self._call("on_fit")
+            event.accept()
+            return
+        if key == Qt.Key_F:
+            self._call("on_zoom_to_selection")
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key_Space and not event.isAutoRepeat() and self._space_pan:
+            self._space_pan = False
+            self.setDragMode(QGraphicsView.RubberBandDrag)
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event):
+        # Space released outside the view (or focus moved away) must
+        # never leave the view stuck in hand-pan mode.
+        if self._space_pan:
+            self._space_pan = False
+            self.setDragMode(QGraphicsView.RubberBandDrag)
+        super().focusOutEvent(event)
+
+    # -- wheel zoom -----------------------------------------------------------
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.ControlModifier:
+            # Ctrl+wheel zooms around the cursor; plain wheel keeps the
+            # default behaviour (vertical scroll). The anchor is only
+            # switched for this one zoom, so button/keyboard zooms
+            # stay centred on the view.
+            self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+            factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
+            self._call("on_zoom_factor", factor)
+            self.setTransformationAnchor(QGraphicsView.AnchorViewCenter)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    # -- middle-mouse pan -----------------------------------------------------
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MiddleButton:
+            self._mid_pan = True
+            self._mid_last = event.position().toPoint()
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._mid_pan and self._mid_last is not None:
+            delta = event.position().toPoint() - self._mid_last
+            self._mid_last = event.position().toPoint()
+            self.horizontalScrollBar().setValue(
+                self.horizontalScrollBar().value() - delta.x())
+            self.verticalScrollBar().setValue(
+                self.verticalScrollBar().value() - delta.y())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MiddleButton and self._mid_pan:
+            self._mid_pan = False
+            self._mid_last = None
+            self.unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)

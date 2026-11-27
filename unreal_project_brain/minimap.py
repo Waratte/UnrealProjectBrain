@@ -109,11 +109,11 @@ class MinimapWidget(QWidget):
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self._dragging = True
-            self._centre_on_point(event.pos())
+            self._centre_on_point(event.position().toPoint())
 
     def mouseMoveEvent(self, event):
         if self._dragging:
-            self._centre_on_point(event.pos())
+            self._centre_on_point(event.position().toPoint())
 
     def mouseReleaseEvent(self, event):
         self._dragging = False

@@ -202,6 +202,45 @@ See `tests/test_responsive.py` (10 tests: viewport growth, graph
 visibility, inspector/toolbar/board scrolling, rapid resizes,
 manual-zoom preservation, minimap and dock scaling).
 
+## Navigation (XMind-style)
+
+Keyboard and mouse navigation on the canvas (also listed in the app
+under Help → Keyboard shortcuts…). Shortcuts only fire when the
+canvas itself has focus — typing in the search box or the Inspector
+is unaffected (Delete in a text field still deletes a character,
+arrows still move the text cursor).
+
+| Keys / gesture | What it does |
+|---|---|
+| → | First child (or next sibling when there is no child) |
+| ← | Parent |
+| ↑ / ↓ | Previous / next sibling |
+| Tab | Create a child of the selected node (and edit its name) |
+| Enter | Edit the selected node's title in the Inspector |
+| Delete | Delete the selected node (asks first, Ctrl+Z undoes it) |
+| Esc | Clear the selection (in the search box: close search, back to canvas) |
+| Space + drag | Pan the canvas (or middle-mouse drag) |
+| Ctrl + mouse wheel | Zoom around the cursor (plain wheel scrolls) |
+| + / - | Zoom in / out |
+| 0 | Fit the whole graph |
+| F (or Ctrl+Shift+F) | Zoom to the selected node |
+| Ctrl+F, then Enter / Shift+Enter | Focus search, then next / previous match |
+| Click a node in the Project tree | Centre it on the canvas and select it |
+| Click / drag the minimap | Jump the main view to that area |
+| Double-click a branch | Collapse / expand it (Mind Map) |
+| Drag from a node's purple port | Connect it to another node |
+| Double-click empty canvas | Create a node there |
+
+Notes: with no selection, any arrow key selects the Game root first.
+Navigation works in Mind Map and Node Graph alike (it follows the
+logical tree, not the screen geometry). A manual zoom or pan leaves
+fit mode, so a later window resize never yanks the view back.
+
+See `tests/test_navigation.py` (19 tests: arrow parent/child/sibling
+moves, Tab child, Enter edit, Delete, Esc, Ctrl+wheel, +/-/0,
+Space+drag, middle-drag, zoom-to-selection, minimap click, tree
+double-click, search cycling).
+
 ## Security fixes in v2
 
 See `tests/test_security_fixes.py` — every fix below has a regression test.
@@ -343,6 +382,11 @@ QT_QPA_PLATFORM=offscreen python -m pytest tests/test_icon.py -v
 # inspector/toolbar/board scrolling, rapid resizes, manual-zoom
 # preservation, minimap + dock scaling (needs PySide6, offscreen):
 QT_QPA_PLATFORM=offscreen python -m pytest tests/test_responsive.py -v
+# XMind-style navigation tests — arrow parent/child/sibling moves,
+# Tab child, Enter edit, Delete, Esc, Ctrl+wheel, +/-/0, Space+drag,
+# middle-drag, zoom-to-selection, minimap click, tree double-click,
+# search cycling (needs PySide6, offscreen):
+QT_QPA_PLATFORM=offscreen python -m pytest tests/test_navigation.py -v
 # Drag-to-connect + minimap (needs PySide6, offscreen):
 QT_QPA_PLATFORM=offscreen python tests/test_canvas_features.py
 # XMind layout + UI/UX regressions (needs PySide6, offscreen):
@@ -400,6 +444,7 @@ Produces `dist\UnrealProjectBrain.exe` (GUI, windowed) and
 | `tests/test_security_fixes.py` | v2 security-fix regression tests (H1-H6, M1-M6, M8-M10, M11, M7) |
 | `tests/test_gui_offscreen.py` | GUI offscreen smoke test |
 | `tests/test_responsive.py` | Responsive layout tests (offscreen) |
+| `tests/test_navigation.py` | XMind-style navigation tests (offscreen) |
 | `tests/test_canvas_features.py` | Drag-to-connect + minimap tests (offscreen) |
 | `tests/test_xmind_layout.py` | XMind layout + UI/UX regressions (offscreen) |
 | `tests/test_http_live.py` | Live HTTP/SSE test (real server subprocess + real client) |

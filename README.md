@@ -154,6 +154,21 @@ causes, all fixed and regression-tested in
 - Node cards are now 220×88 with a type-coloured header strip,
   a status dot, and elided title/path so long names never overflow.
 
+## Icon
+
+The app has its own icon: a violet brain of connected nodes on dark navy.
+`assets/icon.png` is the 512×512 PNG the GUI window and application use
+(`unreal_project_brain/icon.py`, `get_app_icon()` — failure-safe, the app
+still starts if the file is missing), and `assets/icon.ico` holds the
+16/32/48/256 px sizes for the Windows exe. `assets/icon-source.webp` is
+the original generated artwork the PNG/ICO were converted from. The
+binaries are also stored as base64 text (`icon.png.b64`, `icon.ico.b64`);
+`get_icon_path()` decodes that form to a temp cache if the binary is
+missing, and `tools/decode_icon.py` restores the binaries (the build
+scripts and both `.spec` files run it automatically). Both
+PyInstaller specs bundle the icon files as data and the GUI spec sets
+`icon='assets/icon.ico'` for the exe; see `tests/test_icon.py`.
+
 ## Security fixes in v2
 
 See `tests/test_security_fixes.py` — every fix below has a regression test.
@@ -288,6 +303,9 @@ QT_QPA_PLATFORM=offscreen python tests/test_mcp_build.py
 QT_QPA_PLATFORM=offscreen python tests/test_security_fixes.py
 # GUI offscreen smoke test (needs PySide6):
 QT_QPA_PLATFORM=offscreen python tests/test_gui_offscreen.py
+# App icon tests — icon.png 512x512, icon.ico sizes, get_icon_path(),
+# MainWindow window icon (needs PySide6 + Pillow, offscreen):
+QT_QPA_PLATFORM=offscreen python -m pytest tests/test_icon.py -v
 # Drag-to-connect + minimap (needs PySide6, offscreen):
 QT_QPA_PLATFORM=offscreen python tests/test_canvas_features.py
 # XMind layout + UI/UX regressions (needs PySide6, offscreen):

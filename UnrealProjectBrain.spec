@@ -13,6 +13,23 @@
 
 from PyInstaller.utils.hooks import collect_all
 
+import base64
+import os
+
+# Decode the icon binaries from their base64 text form if they are
+# absent (a fresh checkout only has assets/icon.png.b64 / .ico.b64).
+# tools/decode_icon.py does the same thing for the build scripts.
+_spec_dir = os.path.dirname(os.path.abspath(SPECPATH)) if 'SPECPATH' in globals() else os.getcwd()
+for _name in ("icon.png", "icon.ico"):
+    _p = os.path.join(_spec_dir, "assets", _name)
+    _b = _p + ".b64"
+    if not os.path.exists(_p) and os.path.exists(_b):
+        try:
+            with open(_b) as _f, open(_p, "wb") as _o:
+                _o.write(base64.b64decode(_f.read()))
+        except Exception:
+            pass
+
 block_cipher = None
 
 # collect_all('PySide6') pulls in Qt plugins, translations and binaries
@@ -21,6 +38,16 @@ tmp_ret = collect_all('PySide6')
 datas = tmp_ret[0]
 binaries = tmp_ret[1]
 hiddenimports = tmp_ret[2]
+
+# App icon: bundled so the frozen exe finds it via sys._MEIPASS
+# (unreal_project_brain/icon.py), and used as the exe's own icon.
+# Only files that actually exist are listed, so the spec also works
+# from a checkout where the binaries were never decoded.
+datas += [
+    ('assets/' + _n, 'assets')
+    for _n in ('icon.png', 'icon.ico', 'icon.png.b64', 'icon.ico.b64')
+    if os.path.exists(os.path.join(_spec_dir, 'assets', _n))
+]
 
 a = Analysis(
     ['main_gui.py'],
@@ -68,4 +95,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon='assets/icon.ico' if os.path.exists(os.path.join(_spec_dir, 'assets', 'icon.ico')) else None,
 )

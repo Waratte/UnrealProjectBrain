@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 
 from .canvas import GraphScene
 from .db import ProjectDB, seed_mainmenu, validate_db_file
+from .icon import get_app_icon
 from .logging_setup import get_logger
 from .minimap import MinimapWidget
 from .models import NODE_COLORS, NODE_TYPES, RELATIONS, STATUSES, Edge, Node, now_iso
@@ -150,6 +151,11 @@ class MainWindow(QMainWindow):
             seed_mainmenu(self.db)
         self.setWindowTitle("Unreal Project Brain")
         self.resize(1280, 800)
+        # App icon (assets/icon.png): failure-safe — a missing file must
+        # never stop the window from opening.
+        _icon = get_app_icon()
+        if _icon is not None:
+            self.setWindowIcon(_icon)
         self.selected_id: str | None = None
         self._building_inspector = False
         self._last_deleted = None  # (node dict, [edge dicts]) for Undo Delete (H4)
@@ -970,6 +976,11 @@ def main(db_path=None):
     import sys
     app = QApplication(sys.argv)
     apply_theme(app)
+    # App icon for the whole application (dialogs, taskbar): same file
+    # MainWindow uses, failure-safe if the icon is missing.
+    _app_icon = get_app_icon()
+    if _app_icon is not None:
+        app.setWindowIcon(_app_icon)
     try:
         win = MainWindow(db_path)
     except (sqlite3.Error, ValueError, FileNotFoundError) as exc:

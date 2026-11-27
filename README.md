@@ -156,18 +156,22 @@ causes, all fixed and regression-tested in
 
 ## Icon
 
-The app has its own icon: a violet brain of connected nodes on dark navy.
-`assets/icon.png` is the 512×512 PNG the GUI window and application use
-(`unreal_project_brain/icon.py`, `get_app_icon()` — failure-safe, the app
-still starts if the file is missing), and `assets/icon.ico` holds the
-16/32/48/256 px sizes for the Windows exe. `assets/icon-source.webp` is
-the original generated artwork the PNG/ICO were converted from. The
-binaries are also stored as base64 text (`icon.png.b64`, `icon.ico.b64`);
-`get_icon_path()` decodes that form to a temp cache if the binary is
-missing, and `tools/decode_icon.py` restores the binaries (the build
-scripts and both `.spec` files run it automatically). Both
-PyInstaller specs bundle the icon files as data and the GUI spec sets
-`icon='assets/icon.ico'` for the exe; see `tests/test_icon.py`.
+The icon is the violet brain-of-connected-nodes artwork on dark navy
+(assets/icon.png, 512x512, converted from assets/icon-source.webp).
+The white background behind it is removed: the rounded tile's corners
+are transparent, so the icon blends into any background. The GUI window
+uses it via `unreal_project_brain/icon.py` (`get_app_icon()` —
+failure-safe, the app still starts if the file is missing), and
+`assets/icon.ico` holds the 16/32/48/256 px sizes for the Windows exe.
+`assets/icon-source.webp` is the original generated artwork the
+PNG/ICO were converted from. The binaries are also stored as base64
+text (`icon.png.b64`, `icon.ico.b64`); `get_icon_path()` decodes that
+form to a temp cache if the binary is missing, and
+`tools/decode_icon.py` restores the binaries (the build scripts and
+both `.spec` files run it automatically). Both PyInstaller specs
+bundle the icon files as data and both set `icon='assets/icon.ico'`
+for their exe, so the GUI exe and the MCP exe show the icon in
+Explorer; see `tests/test_icon.py`.
 
 ## Security fixes in v2
 

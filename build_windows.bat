@@ -16,7 +16,7 @@ if errorlevel 1 exit /b 1
 pyinstaller --noconfirm --clean --windowed --name UnrealProjectBrain --icon assets/icon.ico --add-data "assets/icon.png;assets" --add-data "assets/icon.ico;assets" --add-data "assets/icon.png.b64;assets" --add-data "assets/icon.ico.b64;assets" main_gui.py
 if errorlevel 1 exit /b 1
 
-pyinstaller --noconfirm --clean --console --name UnrealProjectBrain-MCP mcp_server.py
+pyinstaller --noconfirm --clean --console --name UnrealProjectBrain-MCP --icon assets/icon.ico mcp_server.py
 if errorlevel 1 exit /b 1
 
 echo.

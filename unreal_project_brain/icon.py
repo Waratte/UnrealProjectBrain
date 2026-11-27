@@ -2,6 +2,8 @@
 
 The icon is the violet brain-of-connected-nodes artwork on dark navy
 (assets/icon.png, 512x512, converted from assets/icon-source.webp).
+The white background behind it is removed: the rounded tile's corners
+are transparent, so the icon blends into any background.
 The GUI window and the Windows .exe use it.
 
 The binary icon files are also stored as base64 text

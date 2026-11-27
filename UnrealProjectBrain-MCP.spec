@@ -43,10 +43,10 @@ binaries = []
 hiddenimports = []
 
 # App icon files, bundled so the frozen exe finds them via sys._MEIPASS
-# (unreal_project_brain/icon.py). The MCP server has no window, so it
-# only needs the data files, not an exe icon. Only files that actually
-# exist are listed, so the spec also works from a checkout where the
-# binaries were never decoded.
+# (unreal_project_brain/icon.py). Only files that actually exist are
+# listed, so the spec also works from a checkout where the binaries
+# were never decoded. The MCP exe itself also gets the icon, so the
+# file shows it in Explorer like the GUI exe does.
 datas += [
     ('assets/' + _n, 'assets')
     for _n in ('icon.png', 'icon.ico', 'icon.png.b64', 'icon.ico.b64')
@@ -120,4 +120,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon='assets/icon.ico' if os.path.exists(os.path.join(_spec_dir, 'assets', 'icon.ico')) else None,
 )

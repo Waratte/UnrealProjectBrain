@@ -24,17 +24,17 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QDropEvent, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDockWidget, QFileDialog, QGraphicsView,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMainWindow, QMenu, QMessageBox, QPushButton, QSplitter,
-    QStackedWidget, QTextEdit, QToolBar, QTreeWidget, QTreeWidgetItem,
+    QFrame, QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
+    QSplitter, QStackedWidget, QTextEdit, QToolBar, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
 
-from .canvas import GraphScene
+from .canvas import NODE_H, NODE_W, GraphScene, GraphView
 from .db import ProjectDB, seed_mainmenu, validate_db_file
 from .icon import get_app_icon
 from .logging_setup import get_logger
@@ -52,6 +52,39 @@ TEMPLATES = {
     "Character": ("Content/Blueprints/Player/BP_NewCharacter", "To Build"),
     "System": ("Content/Blueprints/System/NewSystem", "Idea"),
 }
+
+# Shown by Help → Keyboard shortcuts… — keep in sync with GraphView
+# (canvas.py) and _search_cycle/_navigate below.
+SHORTCUTS_TEXT = """Move between nodes (XMind-style tree navigation):
+  →  first child (or next sibling when there is no child)
+  ←  parent
+  ↑ / ↓  previous / next sibling
+
+Edit the structure:
+  Tab  create a child of the selected node (and edit its name)
+  Enter  edit the selected node's title
+  Delete  delete the selected node (asks first, Ctrl+Z undoes it)
+  Esc  clear the selection
+
+Pan and zoom:
+  Space + drag  pan the canvas (or middle-mouse drag)
+  Ctrl + mouse wheel  zoom around the cursor
+  + / -  zoom in / out
+  0  fit the whole graph
+  F  zoom to the selected node (also Ctrl+Shift+F)
+
+Search:
+  Ctrl+F  focus the search box
+  Enter  next match, Shift+Enter  previous match
+  Esc  close the search and return to the canvas
+
+Mouse:
+  Click a node in the Project tree  centre it on the canvas
+  Click / drag the minimap  jump the main view to that area
+  Double-click a branch  collapse / expand it (Mind Map)
+  Drag from a node's purple port  connect it to another node
+  Double-click empty canvas  create a node there
+"""
 
 
 class AutoImportWorker(QObject):
@@ -151,12 +184,29 @@ class MainWindow(QMainWindow):
             seed_mainmenu(self.db)
         self.setWindowTitle("Unreal Project Brain")
         self.resize(1280, 800)
+        # Responsive layout: the window must adapt when resized, never
+        # clip the canvas or the panels. Minimum keeps every view usable.
+        self.setMinimumSize(760, 540)
+        # _fit_mode: True while the canvas shows a fitted graph. A manual
+        # zoom/pan clears it, so a later resize never yanks the user's view.
+        self._fit_mode = True
+        # Debounced resize handler (~150 ms): dragging a window edge must
+        # not thrash layout/fit on every pixel.
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(150)
+        self._resize_timer.timeout.connect(self._on_resized)
         # App icon (assets/icon.png): failure-safe — a missing file must
         # never stop the window from opening.
         _icon = get_app_icon()
         if _icon is not None:
             self.setWindowIcon(_icon)
         self.selected_id: str | None = None
+        # Search cycling state: the current query and its matches, so
+        # Enter in the search box walks through them (see _search_cycle).
+        self._search_query: str = ""
+        self._search_hits: list[str] = []
+        self._search_index: int = -1
         self._building_inspector = False
         self._last_deleted = None  # (node dict, [edge dicts]) for Undo Delete (H4)
         self._import_thread: QThread | None = None
@@ -254,46 +304,99 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Invalid data", str(exc))
 
     # -- UI construction ------------------------------------------------------
+    @staticmethod
+    def _vline():
+        """Thin vertical separator for the toolbar row."""
+        line = QFrame()
+        line.setFrameShape(QFrame.VLine)
+        line.setFrameShadow(QFrame.Sunken)
+        return line
+
     def _setup_ui(self):
-        # Top toolbar: view switcher + search + zoom
+        # Top toolbar: view switcher + search + zoom.
+        # Responsive: the buttons live in one row inside a horizontal
+        # QScrollArea, so at narrow window widths they scroll instead
+        # of being clipped off the edge (a plain QToolBar just cuts
+        # widgets that no longer fit).
         toolbar = QToolBar("Views")
+        toolbar.setMovable(False)
+        toolbar.setFloatable(False)
         self.addToolBar(toolbar)
+        bar_scroll = QScrollArea()
+        bar_scroll.setWidgetResizable(True)
+        bar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        bar_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        bar_scroll.setFixedHeight(46)
+        bar_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        bar_scroll.setFrameShape(QScrollArea.NoFrame)
+        self.toolbar_scroll = bar_scroll
+        bar_widget = QWidget()
+        bar_layout = QHBoxLayout(bar_widget)
+        bar_layout.setContentsMargins(0, 0, 0, 0)
+        bar_layout.setSpacing(6)
         self.view_buttons = {}
         for label, mode in (("Mind Map", "mindmap"), ("Node Graph", "graph"), ("Board", "board")):
             btn = QPushButton(label)
             btn.setCheckable(True)
             btn.clicked.connect(lambda _c, m=mode: self.set_view(m))
-            toolbar.addWidget(btn)
+            bar_layout.addWidget(btn)
             self.view_buttons[mode] = btn
-        toolbar.addSeparator()
+        bar_layout.addWidget(self._vline())
         self.search_box = QLineEdit()
         self.search_box.setPlaceholderText("Search  (Ctrl+F)")
         self.search_box.setMaximumWidth(220)
-        self.search_box.returnPressed.connect(self._search)
-        toolbar.addWidget(self.search_box)
-        toolbar.addSeparator()
-        for label, fn in (("Zoom -", lambda: self._zoom(0.8)), ("Zoom +", lambda: self._zoom(1.25)),
-                          ("Fit", self._fit_view), ("100%", self._zoom_100)):
+        # Search keys are handled in eventFilter (Enter = next match,
+        # Shift+Enter = previous, Esc = back to the canvas), so no
+        # returnPressed connection — the filter consumes Return first.
+        self.search_box.installEventFilter(self)
+        bar_layout.addWidget(self.search_box)
+        bar_layout.addWidget(self._vline())
+        for label, tip, fn in (("Zoom -", "Zoom out  (-)", lambda: self._zoom(0.8)),
+                               ("Zoom +", "Zoom in  (+)", lambda: self._zoom(1.25)),
+                               ("Fit", "Fit the whole graph  (0)", self._fit_view),
+                               ("100%", "100% zoom", lambda: self._zoom_100(set_focus=True))):
             btn = QPushButton(label)
+            btn.setToolTip(tip)
             btn.clicked.connect(fn)
-            toolbar.addWidget(btn)
-        toolbar.addSeparator()
+            bar_layout.addWidget(btn)
+        zoom_sel_btn = QPushButton("Zoom to selection")
+        zoom_sel_btn.setToolTip("Centre and zoom to the selected node  (F / Ctrl+Shift+F)")
+        zoom_sel_btn.clicked.connect(self._zoom_to_selection)
+        bar_layout.addWidget(zoom_sel_btn)
+        bar_layout.addWidget(self._vline())
         # XMind-style actions: tidy the whole map, collapse/expand branches.
         for label, fn in (("Auto Layout", self._auto_layout),
                           ("Collapse all", self._collapse_all),
                           ("Expand all", self._expand_all)):
             btn = QPushButton(label)
             btn.clicked.connect(fn)
-            toolbar.addWidget(btn)
+            bar_layout.addWidget(btn)
+        bar_layout.addStretch(1)
+        bar_scroll.setWidget(bar_widget)
+        toolbar.addWidget(bar_scroll)
 
         # Centre: canvas + board in a stacked widget
         self.scene = GraphScene(self.db)
         self.scene.on_node_selected = self._on_canvas_selected
         self.scene.on_empty_double_click = self._on_empty_double_click
         self.scene.on_node_moved_db = self._on_node_moved
-        self.view = QGraphicsView(self.scene)
+        self.view = GraphView(self.scene)
+        # XMind-style navigation (GraphView, canvas.py): keyboard moves
+        # the selection through the tree, Tab adds a child, Enter edits
+        # the title, Delete removes the node, Esc clears the selection.
+        self.view.on_navigate = self._navigate
+        self.view.on_create_child = self._create_child
+        self.view.on_edit_title = self._edit_title
+        self.view.on_delete_selected = self._delete_selected
+        self.view.on_clear_selection = self._clear_selection
+        self.view.on_zoom_factor = self._zoom
+        self.view.on_fit = self._fit_view
+        self.view.on_zoom_to_selection = self._zoom_to_selection
         self.view.setDragMode(QGraphicsView.RubberBandDrag)
         self.view.setRenderHint(self.view.renderHints())
+        # Responsive: view resizes (e.g. a dock dragged wider) also
+        # restart the debounced refit timer — see eventFilter.
+        self.view.installEventFilter(self)
 
         # Minimap overlay: bottom-right of the canvas, live overview.
         self.minimap = MinimapWidget(self.view, self.scene)
@@ -309,6 +412,7 @@ class MainWindow(QMainWindow):
 
         self.board_widget = QWidget()
         board_layout = QHBoxLayout(self.board_widget)
+        board_layout.setContentsMargins(0, 0, 0, 0)
         self.board_lists: dict[str, BoardList] = {}
         for status in STATUSES:
             col = QVBoxLayout()
@@ -318,12 +422,20 @@ class MainWindow(QMainWindow):
             col.addWidget(lst)
             self.board_lists[status] = lst
             wrapper = QWidget()
+            # Responsive: a column never crushes below 150 px — at narrow
+            # widths the board scrolls horizontally instead.
+            wrapper.setMinimumWidth(150)
             wrapper.setLayout(col)
             board_layout.addWidget(wrapper)
 
+        # Board in a scroll area: columns keep their minimum width and
+        # the board scrolls horizontally at narrow window sizes.
+        self.board_scroll = QScrollArea()
+        self.board_scroll.setWidgetResizable(True)
+        self.board_scroll.setWidget(self.board_widget)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.canvas_container)  # 0 = canvas + minimap overlay
-        self.stack.addWidget(self.board_widget)  # 1 = board
+        self.stack.addWidget(self.board_scroll)  # 1 = board
         self.setCentralWidget(self.stack)
 
         # Left dock: folder tree + templates + validation.
@@ -331,14 +443,18 @@ class MainWindow(QMainWindow):
         # template buttons in one row forced the dock wide, and the
         # validation list stole the tree's height.
         left = QDockWidget("Project", self)
-        left.setMinimumWidth(280)
+        left.setMinimumWidth(220)
         left.setMaximumWidth(340)
+        self.left_dock = left
         left_w = QWidget()
         left_l = QVBoxLayout(left_w)
         left_l.addWidget(QLabel("<b>Folder structure</b>"))
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
         self.tree.itemClicked.connect(self._on_tree_clicked)
+        # itemActivated fires on double-click AND on Enter — keyboard
+        # users get the same "centre the node" as mouse users.
+        self.tree.itemActivated.connect(self._on_tree_clicked)
         left_l.addWidget(self.tree, 1)
         left_l.addWidget(QLabel("<b>Add node (1 click = create)</b>"))
         tpl_grid = QGridLayout()
@@ -356,7 +472,7 @@ class MainWindow(QMainWindow):
 
         # Right dock: inspector (hidden until a node is selected)
         self.inspector_dock = QDockWidget("Inspector", self)
-        self.inspector_dock.setMinimumWidth(280)
+        self.inspector_dock.setMinimumWidth(240)
         self.inspector_dock.setMaximumWidth(360)
         insp = QWidget()
         l = QVBoxLayout(insp)
@@ -404,7 +520,14 @@ class MainWindow(QMainWindow):
         del_btn.clicked.connect(self._delete_selected)
         l.addWidget(del_btn)
         l.addStretch(1)
-        self.inspector_dock.setWidget(insp)
+        # Responsive: the inspector scrolls vertically instead of
+        # clipping its bottom buttons (Save/Delete) at small heights;
+        # fields stretch to the panel width.
+        self.inspector_scroll = QScrollArea()
+        self.inspector_scroll.setWidgetResizable(True)
+        self.inspector_scroll.setWidget(insp)
+        self.inspector_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.inspector_dock.setWidget(self.inspector_scroll)
         self.addDockWidget(Qt.RightDockWidgetArea, self.inspector_dock)
         self.inspector_dock.hide()
         for w in (self.f_name, self.f_path, self.f_tags, self.f_purpose, self.f_notes, self.f_extra):
@@ -448,7 +571,102 @@ class MainWindow(QMainWindow):
         search_act.setShortcut(QKeySequence.Find)
         search_act.triggered.connect(lambda: self.search_box.setFocus())
         self.addAction(search_act)
-        self.statusBar().showMessage("Ready — double-click empty canvas to add a node.")
+        zoom_sel_act = QAction("Zoom to Selection", self)
+        zoom_sel_act.setShortcut("Ctrl+Shift+F")
+        zoom_sel_act.triggered.connect(self._zoom_to_selection)
+        self.addAction(zoom_sel_act)
+        # Help menu: the shortcuts are the discoverable part of
+        # XMind-style navigation — a dialog beats a hidden README page.
+        help_menu = menu.addMenu("Help")
+        shortcuts_act = QAction("Keyboard shortcuts…", self)
+        shortcuts_act.triggered.connect(self._show_shortcuts)
+        help_menu.addAction(shortcuts_act)
+        self.statusBar().showMessage(
+            "Ready — double-click empty canvas to add a node. "
+            "Arrows navigate, Tab adds a child, Ctrl+F searches, F zooms to selection.")
+
+    # -- responsive layout ------------------------------------------------
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Debounced: dragging a window edge fires this on every pixel.
+        if getattr(self, "_resize_timer", None) is not None:
+            self._resize_timer.start()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # First show: the viewport now has a real size, so fit once.
+        if getattr(self, "_resize_timer", None) is not None:
+            self._resize_timer.start()
+
+    def eventFilter(self, obj, event):
+        # Search box keys: Enter walks the matches (Shift+Enter goes
+        # back), Esc closes the search and returns focus to the canvas.
+        # Returning True consumes the key, so QLineEdit never fires
+        # returnPressed for it — one path handles Enter.
+        if obj is getattr(self, "search_box", None) and event.type() == QEvent.KeyPress:
+            key = event.key()
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                self._search_cycle(-1 if event.modifiers() & Qt.ShiftModifier else 1)
+                return True
+            if key == Qt.Key_Escape:
+                self.search_box.clear()
+                self._search_query = ""
+                self._search_hits = []
+                self._search_index = -1
+                self.view.setFocus()
+                self.statusBar().showMessage("Search closed.")
+                return True
+        # The view can resize without the window resizing (a dock dragged
+        # wider/narrower) — that also restarts the debounced refit.
+        if obj is getattr(self, "view", None) and event.type() == QEvent.Resize:
+            if getattr(self, "_resize_timer", None) is not None:
+                self._resize_timer.start()
+        return super().eventFilter(obj, event)
+
+    def _on_resized(self):
+        """Debounced (~150 ms) window/view resize handler.
+
+        Keeps the layout proportional: docks get a share of the window
+        width (clamped to their min/max), the minimap scales with the
+        viewport, and a fitted graph is re-fitted so it stays fully
+        visible at small sizes and uses the space at large ones. A
+        manually zoomed/panned view (_fit_mode False) is never yanked.
+        """
+        if getattr(self, "stack", None) is None:
+            return
+        # Docks: proportional share of the window width, clamped — but
+        # only when the WINDOW width actually changed. A dock dragged
+        # by hand resizes the view without resizing the window, and
+        # must not be overridden 150 ms later.
+        w = self.width()
+        width_changed = w != getattr(self, "_last_resized_width", None)
+        self._last_resized_width = w
+        if width_changed:
+            try:
+                docks, sizes = [], []
+                if getattr(self, "left_dock", None) is not None and not self.left_dock.isHidden():
+                    docks.append(self.left_dock)
+                    sizes.append(max(220, min(340, int(w * 0.22))))
+                if getattr(self, "inspector_dock", None) is not None and not self.inspector_dock.isHidden():
+                    docks.append(self.inspector_dock)
+                    sizes.append(max(240, min(360, int(w * 0.24))))
+                if docks:
+                    self.resizeDocks(docks, sizes, Qt.Horizontal)
+            except Exception:
+                logger.exception("resizeDocks failed")
+        # Minimap: scale with the canvas viewport.
+        try:
+            vp = self.view.viewport().size()
+            self.minimap.set_view_size(vp.width(), vp.height())
+        except Exception:
+            logger.exception("minimap resize failed")
+        # Re-fit a fitted graph; never touch a manually zoomed view.
+        if self.stack.currentIndex() == 0 and getattr(self, "_fit_mode", False):
+            self._fit_view()
+        try:
+            self.minimap.update()
+        except Exception:
+            pass
 
     # -- views ------------------------------------------------------------------
     def set_view(self, mode):
@@ -468,15 +686,26 @@ class MainWindow(QMainWindow):
 
     def _zoom(self, factor):
         # Clamp the zoom so nodes can never shrink to unreadable specks
-        # or blow up off-screen.
+        # or blow up off-screen. A manual zoom leaves fit mode: later
+        # resizes must not yank the user's view back to a fit.
+        self._fit_mode = False
         new_scale = self.view.transform().m11() * factor
         if new_scale < 0.2 or new_scale > 2.0:
             return
         self.view.scale(factor, factor)
+        # Zoom buttons/keys/wheel are canvas actions: keep keyboard
+        # focus on the canvas so arrows/Tab keep working afterwards.
+        self.view.setFocus()
 
-    def _zoom_100(self):
+    def _zoom_100(self, set_focus=False):
+        self._fit_mode = False
         self.view.resetTransform()
         self.view.centerOn(self.scene.content_rect().center())
+        # Only the toolbar button passes set_focus=True: _fit_view also
+        # calls this, and a debounced resize must never steal focus
+        # from the search box or the Inspector mid-typing.
+        if set_focus:
+            self.view.setFocus()
 
     def _fit_view(self):
         """Fit the *content* (node cards), capped at 100% zoom.
@@ -491,6 +720,10 @@ class MainWindow(QMainWindow):
         self.view.fitInView(rect.adjusted(-40, -40, 40, 40), Qt.KeepAspectRatio)
         if self.view.transform().m11() > 1.0:
             self._zoom_100()
+        # Set AFTER _zoom_100: it clears fit mode (it is also the manual
+        # "100%" button), but a fit that ends at 100% is still a fit —
+        # later resizes must re-fit it.
+        self._fit_mode = True
 
     def _auto_layout(self):
         """XMind tree layout, applied to the stored positions."""
@@ -508,6 +741,115 @@ class MainWindow(QMainWindow):
     def _expand_all(self):
         self.scene.expand_all()
         self._fit_view()
+
+    # -- XMind-style navigation ----------------------------------------------
+    def _navigate(self, direction):
+        """Arrow keys move the selection through the tree (GraphView).
+
+        Right = first child (or next sibling when there is no child),
+        Left = parent, Up/Down = previous/next sibling. With no
+        selection, any arrow selects the Game root. The new selection
+        is centred into view and the Inspector follows it.
+        """
+        root_id, children, parent, orphans = self.scene.build_tree(self.db.list_nodes())
+        if not root_id:
+            return
+        cur = self.selected_id
+        if cur is None or self.db.get_node(cur) is None:
+            self.select_node(root_id, center=True)
+            return
+        par = parent.get(cur)
+        if par is not None:
+            sibs = list(children.get(par, []))
+        elif cur == root_id:
+            sibs = []
+        else:  # orphan: siblings are the other orphans, by name
+            sibs = sorted((n.id for n in orphans),
+                          key=lambda nid: (self.db.get_node(nid) or Node(name="")).name)
+        target = None
+        if direction == "left":
+            target = par
+        elif direction == "right":
+            kids = list(children.get(cur, []))
+            if kids:
+                target = kids[0]
+            elif sibs:
+                i = sibs.index(cur)
+                target = sibs[i + 1] if i + 1 < len(sibs) else None
+        elif direction in ("up", "down") and sibs:
+            i = sibs.index(cur)
+            j = i - 1 if direction == "up" else i + 1
+            if 0 <= j < len(sibs):
+                target = sibs[j]
+        if target:
+            self.select_node(target, center=True)
+
+    def _create_child(self):
+        """Tab: create a child of the selected node and edit its name."""
+        parent = self.db.get_node(self.selected_id) if self.selected_id else None
+        if parent is None:
+            self.statusBar().showMessage(
+                "Select a node first — Tab adds a child to the selected node.")
+            return
+        with self._db_guard("Create child node"):
+            base = "NewNode"
+            name, i = base, 2
+            while self.db.get_node_by_name(name):
+                name = f"{base}{i}"
+                i += 1
+            child = Node(name=name, type="System",
+                         path="Content/Blueprints/System/NewNode", status="Idea",
+                         purpose=f"Child of {parent.name} — edit me in the Inspector",
+                         x=float(parent.x) + NODE_W + 90, y=float(parent.y))
+            self.db.add_node(child)
+            try:
+                self.db.add_edge(Edge(from_id=parent.id, to_id=child.id, relation="Uses"))
+            except ValueError:
+                pass  # edge already exists — the node itself is new
+            self.refresh_all()
+            self.select_node(child.id, center=True)
+            self._edit_title()
+            self.statusBar().showMessage(
+                f"Created child '{name}' of '{parent.name}' — type a name, Enter to save.")
+
+    def _edit_title(self):
+        """Enter: edit the selected node's title in the Inspector."""
+        if not self.selected_id:
+            return
+        if self.inspector_dock.isHidden():
+            self.select_node(self.selected_id)
+        self.f_name.setFocus()
+        self.f_name.selectAll()
+
+    def _clear_selection(self):
+        """Esc: clear the canvas selection and hide the Inspector."""
+        self.scene.clearSelection()
+        self.selected_id = None
+        self.inspector_dock.hide()
+        self.statusBar().showMessage("Selection cleared.")
+
+    def _zoom_to_selection(self):
+        """F / Ctrl+Shift+F: centre and zoom to the selected node."""
+        item = self.scene.node_items.get(self.selected_id) if self.selected_id else None
+        if item is None:
+            self.statusBar().showMessage("Zoom to selection: select a node first.")
+            return
+        self._fit_mode = False
+        rect = QRectF(item.scenePos().x(), item.scenePos().y(),
+                      NODE_W, NODE_H).adjusted(-60, -60, 60, 60)
+        self.view.fitInView(rect, Qt.KeepAspectRatio)
+        scale = self.view.transform().m11()
+        if scale > 2.0 or scale < 0.2:
+            # fitInView can overshoot on a single 220x88 card — clamp
+            # to the same 0.2–2.0 range as _zoom and re-centre.
+            clamped = min(2.0, max(0.2, scale))
+            self.view.resetTransform()
+            self.view.scale(clamped, clamped)
+            self.view.centerOn(item)
+        self.view.setFocus()
+
+    def _show_shortcuts(self):
+        QMessageBox.information(self, "Keyboard shortcuts", SHORTCUTS_TEXT)
 
     # -- refresh ------------------------------------------------------------------
     def refresh_all(self):
@@ -780,23 +1122,42 @@ class MainWindow(QMainWindow):
         self.refresh_all()
         self.statusBar().showMessage("Edge created.")
 
-    def _search(self):
+    def _search_cycle(self, direction=1):
+        """Enter in the search box walks the matches (Shift+Enter back).
+
+        The first Enter for a new query runs the search and lands on
+        match 1; every further Enter moves to the next match, wrapping
+        around. The match is centred on the canvas and the status bar
+        shows "n/total: name (type)".
+        """
         q = self.search_box.text().strip()
         if not q:
+            self.statusBar().showMessage("Type a name to search.")
             return
-        try:
-            hits = self.db.search(q)
-        except sqlite3.Error as exc:
-            logger.error("Search failed: %s", exc)
-            self.statusBar().showMessage(f"Search failed: {exc}")
-            return
-        if not hits:
+        if q.lower() != (self._search_query or "").lower():
+            try:
+                self._search_hits = [n.id for n in self.db.search(q)]
+            except sqlite3.Error as exc:
+                logger.error("Search failed: %s", exc)
+                self.statusBar().showMessage(f"Search failed: {exc}")
+                return
+            self._search_query = q
+            self._search_index = -1
+        if not self._search_hits:
             self.statusBar().showMessage(f"No node matches '{q}'.")
             return
-        node = hits[0]
-        self.set_view("graph")
-        self.select_node(node.id, center=True)
-        self.statusBar().showMessage(f"Found: {node.name} ({node.type})")
+        self._search_index = (self._search_index + direction) % len(self._search_hits)
+        node_id = self._search_hits[self._search_index]
+        # Only switch views if the Board is showing — never re-fit a
+        # graph the user is already looking at.
+        if self.stack.currentIndex() == 1:
+            self.set_view("graph")
+        self.select_node(node_id, center=True)
+        node = self.db.get_node(node_id)
+        if node:
+            self.statusBar().showMessage(
+                f"Found {self._search_index + 1}/{len(self._search_hits)}: "
+                f"{node.name} ({node.type}) — Enter: next, Shift+Enter: previous")
 
     # -- file actions ---------------------------------------------------------------
     def _new_project(self):

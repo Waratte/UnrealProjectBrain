@@ -13,7 +13,7 @@ python -m pip install -r requirements.txt
 python tools/decode_icon.py
 
 pyinstaller --noconfirm --clean --windowed --name UnrealProjectBrain --icon assets/icon.ico --add-data "assets/icon.png;assets" --add-data "assets/icon.ico;assets" --add-data "assets/icon.png.b64;assets" --add-data "assets/icon.ico.b64;assets" main_gui.py
-pyinstaller --noconfirm --clean --console --name UnrealProjectBrain-MCP mcp_server.py
+pyinstaller --noconfirm --clean --console --name UnrealProjectBrain-MCP --icon assets/icon.ico mcp_server.py
 
 Write-Host ""
 Write-Host "Built:"

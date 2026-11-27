@@ -31,6 +31,16 @@ def test_icon_png_exists_and_is_512():
         assert im.size == (512, 512), im.size
 
 
+def test_icon_png_has_transparent_corners():
+    """The white background behind the icon is removed: the rounded
+    tile's corners are fully transparent, the artwork itself opaque."""
+    with Image.open(ASSETS / "icon.png") as im:
+        assert im.mode == "RGBA", im.mode
+        for corner in [(0, 0), (511, 0), (0, 511), (511, 511), (5, 5)]:
+            assert im.getpixel(corner)[3] == 0, (corner, im.getpixel(corner))
+        assert im.getpixel((256, 256))[3] == 255
+
+
 def test_icon_ico_has_all_sizes():
     p = ASSETS / "icon.ico"
     assert p.is_file(), "assets/icon.ico missing"
@@ -98,15 +108,16 @@ def test_mainwindow_has_icon_offscreen():
 
 def run():
     test_icon_png_exists_and_is_512()
+    test_icon_png_has_transparent_corners()
     test_icon_ico_has_all_sizes()
     test_icon_b64_matches_binary()
     test_decode_icon_restores_binaries()
     test_get_icon_path_returns_existing_file()
     test_get_app_icon_is_not_null()
     test_mainwindow_has_icon_offscreen()
-    print("Icon tests PASSED (icon.png 512x512, icon.ico 16/32/48/256, "
-          "b64 round-trip + decode_icon + get_icon_path() + "
-          "MainWindow window icon OK)")
+    print("Icon tests PASSED (icon.png 512x512 RGBA with transparent "
+          "corners, icon.ico 16/32/48/256, b64 round-trip + decode_icon + "
+          "get_icon_path() + MainWindow window icon OK)")
 
 
 if __name__ == "__main__":

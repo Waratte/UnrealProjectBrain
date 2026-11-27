@@ -27,6 +27,18 @@ class MinimapWidget(QWidget):
         self.setToolTip("Minimap — click to centre the canvas on that point")
         self._dragging = False
 
+    def set_view_size(self, view_w: int, view_h: int):
+        """Scale the overlay with the canvas viewport.
+
+        Was a fixed 200x140, which covered a large chunk of a small
+        canvas. Now ~18% of the viewport width (120–220 px), keeping
+        the 200:140 aspect ratio.
+        """
+        mw = max(120, min(220, int(view_w * 0.18)))
+        mh = max(84, min(154, int(mw * 0.7)))
+        if self.width() != mw or self.height() != mh:
+            self.setFixedSize(mw, mh)
+
     # -- geometry -----------------------------------------------------------
     def _bounds(self) -> QRectF:
         """Scene-space bounding rect of all nodes (with padding)."""
@@ -97,11 +109,11 @@ class MinimapWidget(QWidget):
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self._dragging = True
-            self._centre_on_point(event.pos())
+            self._centre_on_point(event.position().toPoint())
 
     def mouseMoveEvent(self, event):
         if self._dragging:
-            self._centre_on_point(event.pos())
+            self._centre_on_point(event.position().toPoint())
 
     def mouseReleaseEvent(self, event):
         self._dragging = False

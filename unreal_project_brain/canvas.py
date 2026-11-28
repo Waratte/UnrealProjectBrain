@@ -223,6 +223,15 @@ class GraphScene(QGraphicsScene):
         self.on_empty_double_click = None
         self.on_node_moved_db = None
         self.on_scene_changed = None
+        # Node-drag state (see refresh() / mouseReleaseEvent): while a
+        # node is being dragged, the scene items must NOT be destroyed
+        # — a refresh/reload mid-drag deletes the item under the cursor
+        # and the node jumps back to its last saved position.
+        self._node_drag_active = False
+        self._refresh_pending = False
+        # Called when a node drag ends (gui.py runs anything that was
+        # deferred mid-drag: pending refit / reload).
+        self.on_drag_finished = None
         self.setSceneRect(QRectF(-400, -300, 800, 600))
         self._move_commit_timer = QTimer()
         self._move_commit_timer.setSingleShot(True)
@@ -432,8 +441,24 @@ class GraphScene(QGraphicsScene):
         self.collapsed = set()
         self.refresh()
 
+    def is_drag_active(self) -> bool:
+        """True while the user is dragging a node with the mouse held.
+
+        gui.py asks this before any refit/reload: both rebuild the
+        view or the scene and must wait until the drag ends.
+        """
+        return self._node_drag_active
+
     # -- data ---------------------------------------------------------------
     def refresh(self):
+        # Never destroy the scene items while a node drag is in
+        # progress: refresh() clear()s the scene, which deletes the
+        # item under the cursor — the drag dies and the node snaps
+        # back to its last saved position. Defer it; the release
+        # handler flushes it (see mouseReleaseEvent).
+        if self._node_drag_active:
+            self._refresh_pending = True
+            return
         self.cancel_drag_connect()
         self.clear()
         self.node_items = {}
@@ -615,6 +640,15 @@ class GraphScene(QGraphicsScene):
             self.start_drag_connect(port.node_id, event.scenePos())
             return
         super().mousePressEvent(event)
+        # A press on a node starts a node drag (the scene's mouse
+        # grabber is the NodeItem itself, even for presses on its
+        # title text). While it is held, refresh() is deferred and
+        # gui.py defers refits/reloads — see refresh() and
+        # mouseReleaseEvent. A press on empty canvas grabs nothing.
+        grabber = self.mouseGrabberItem()
+        while grabber is not None and not isinstance(grabber, NodeItem):
+            grabber = grabber.parentItem()
+        self._node_drag_active = grabber is not None
         selected = self.selectedItems()
         if selected and isinstance(selected[0], NodeItem):
             nid = selected[0].node_id
@@ -637,8 +671,20 @@ class GraphScene(QGraphicsScene):
         if self.drag_connect_from is not None:
             self.finish_drag_connect(event.scenePos())
             return
+        was_dragging = self._node_drag_active
         super().mouseReleaseEvent(event)
         self.commit_pending_moves()
+        if was_dragging:
+            self._node_drag_active = False
+            # Flush a refresh that was deferred mid-drag (the DB now
+            # holds the final position, so the rebuilt item lands
+            # exactly where the drag ended), then let the GUI run
+            # anything else it deferred (pending refit / reload).
+            if self._refresh_pending:
+                self._refresh_pending = False
+                self.refresh()
+            if self.on_drag_finished is not None:
+                self.on_drag_finished()
 
 
 class GraphView(QGraphicsView):

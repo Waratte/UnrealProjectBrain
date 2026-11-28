@@ -245,6 +245,16 @@ the project. The tidy tree layout is only the default: dragging a
 node marks it as hand-placed, and only the explicit **Auto Layout**
 button puts it back on the tree. See `tests/test_free_drag.py`.
 
+**No jumps while dragging:** a drag can no longer teleport the node.
+Refits (from the Inspector opening or a window resize) and project
+reloads/refreshes wait until the mouse is released and then run —
+before, a refit mid-drag flung the node +437 px (or +2975 px on a
+resize), and a reload mid-drag deleted the item under the cursor so
+the node snapped back to its last saved position. Drag commits are
+also recorded as the app's own writes, so the external-change watcher
+no longer mistakes them for an AI edit and reloads. See
+`tests/test_drag_jump.py`.
+
 **Free panning:** hold the middle mouse button (or Space) and drag —
 the canvas pans freely in any direction, at any zoom, in both views,
 with the content following the cursor. The pan is clamped to about
@@ -412,6 +422,10 @@ QT_QPA_PLATFORM=offscreen python -m pytest tests/test_free_drag.py -v
 # axes at any zoom, both views, nodes/edges untouched, minimap
 # follows, pan clamped to content (needs PySide6, offscreen):
 QT_QPA_PLATFORM=offscreen python -m pytest tests/test_pan.py -v
+# No node jumps while dragging — refit/reload/refresh mid-drag are
+# deferred until release, drag commits do not trigger the watcher
+# (needs PySide6, offscreen):
+QT_QPA_PLATFORM=offscreen python -m pytest tests/test_drag_jump.py -v
 # Drag-to-connect + minimap (needs PySide6, offscreen):
 QT_QPA_PLATFORM=offscreen python tests/test_canvas_features.py
 # XMind layout + UI/UX regressions (needs PySide6, offscreen):
@@ -472,6 +486,7 @@ Produces `dist\UnrealProjectBrain.exe` (GUI, windowed) and
 | `tests/test_navigation.py` | XMind-style navigation tests (offscreen) |
 | `tests/test_free_drag.py` | Free 2D node dragging tests (offscreen) |
 | `tests/test_pan.py` | Free 2D canvas panning tests (offscreen) |
+| `tests/test_drag_jump.py` | No node jumps while dragging tests (offscreen) |
 | `tests/test_canvas_features.py` | Drag-to-connect + minimap tests (offscreen) |
 | `tests/test_xmind_layout.py` | XMind layout + UI/UX regressions (offscreen) |
 | `tests/test_http_live.py` | Live HTTP/SSE test (real server subprocess + real client) |

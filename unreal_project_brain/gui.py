@@ -192,6 +192,12 @@ class MainWindow(QMainWindow):
         # _fit_mode: True while the canvas shows a fitted graph. A manual
         # zoom/pan clears it, so a later resize never yanks the user's view.
         self._fit_mode = True
+        # Deferred while a node drag is in progress (scene.on_drag_finished
+        # flushes them on release): a refit or a reload mid-drag changes
+        # the view transform / rebuilds the scene and the dragged node
+        # jumps — see _on_drag_finished.
+        self._refit_pending = False
+        self._reload_pending = False
         # Debounced resize handler (~150 ms): dragging a window edge must
         # not thrash layout/fit on every pixel.
         self._resize_timer = QTimer(self)
@@ -261,6 +267,14 @@ class MainWindow(QMainWindow):
 
     def _reload_from_disk(self):
         """Reopen the DB and refresh, preserving selection/view/zoom."""
+        if getattr(self, "scene", None) is not None \
+                and self.scene.is_drag_active():
+            # A reload rebuilds the scene (refresh() clear()s it) and
+            # destroys the item being dragged — the drag dies and the
+            # node snaps back to its last saved position. Defer it;
+            # _on_drag_finished runs it when the mouse is released.
+            self._reload_pending = True
+            return
         self._reloading = True
         try:
             selected_id = self.selected_id
@@ -382,6 +396,7 @@ class MainWindow(QMainWindow):
         self.scene.on_node_selected = self._on_canvas_selected
         self.scene.on_empty_double_click = self._on_empty_double_click
         self.scene.on_node_moved_db = self._on_node_moved
+        self.scene.on_drag_finished = self._on_drag_finished
         self.view = GraphView(self.scene)
         # XMind-style navigation (GraphView, canvas.py): keyboard moves
         # the selection through the tree, Tab adds a child, Enter edits
@@ -636,6 +651,16 @@ class MainWindow(QMainWindow):
         """
         if getattr(self, "stack", None) is None:
             return
+        # Never refit (or move the docks) while a node drag is in
+        # progress: _fit_view changes the view transform under the
+        # cursor and the dragged node jumps to a different place
+        # (measured: +437 px on an Inspector-open drag, +2975 px on a
+        # window-resize drag). Defer it; _on_drag_finished runs it
+        # when the mouse is released.
+        if getattr(self, "scene", None) is not None \
+                and self.scene.is_drag_active():
+            self._refit_pending = True
+            return
         # Docks: proportional share of the window width, clamped — but
         # only when the WINDOW width actually changed. A dock dragged
         # by hand resizes the view without resizing the window, and
@@ -669,6 +694,21 @@ class MainWindow(QMainWindow):
             self.minimap.update()
         except Exception:
             pass
+
+    def _on_drag_finished(self):
+        """A node drag just ended: run what was deferred mid-drag.
+
+        The scene already flushed a deferred refresh (with the final
+        position committed) before calling this. Reload first — it
+        rebuilds the views — then refit, so the fit uses the final
+        viewport and content.
+        """
+        if getattr(self, "_reload_pending", False):
+            self._reload_pending = False
+            self._reload_from_disk()
+        if getattr(self, "_refit_pending", False):
+            self._refit_pending = False
+            self._on_resized()
 
     # -- views ------------------------------------------------------------------
     def set_view(self, mode):
@@ -998,6 +1038,13 @@ class MainWindow(QMainWindow):
                 node.x, node.y = float(x), float(y)
                 node.pos_manual = True
                 self.db.update_node(node)
+                # Own write: record the new signature, or the 2 s
+                # external-change watcher mistakes our own drag commit
+                # for an AI edit and reloads (rebuilding the scene)
+                # while the drag is still going — the node jumps back
+                # to its last saved position. refresh_all() does this
+                # too, but this path does not call it.
+                self._db_signature = self._db_file_signature()
 
     def _on_canvas_selected(self, value):
         if isinstance(value, str) and value.startswith("__connect__:"):
@@ -1082,6 +1129,10 @@ class MainWindow(QMainWindow):
             except ValueError:
                 QMessageBox.warning(self, "Extra JSON", "Extra is not valid JSON — kept the old value.")
             self.db.update_node(node)
+            # Own write (same reason as _on_node_moved): refresh_all()
+            # is not called here, so record the signature or the
+            # external-change watcher reloads on our own save.
+            self._db_signature = self._db_file_signature()
             # Refresh views without losing the inspector
             self.scene.refresh()
             self._refresh_tree()

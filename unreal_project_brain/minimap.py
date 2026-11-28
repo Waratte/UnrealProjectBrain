@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QWidget
 
 from .canvas import NODE_H, NODE_W
 from .models import NODE_COLORS
+from .theme import COLORS
 
 
 class MinimapWidget(QWidget):
@@ -78,25 +79,30 @@ class MinimapWidget(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#1A1D21"))
+        painter.fillRect(self.rect(), QColor(COLORS["panel"]))
         scale, ox, oy, _bounds = self._transform()
         # Node rectangles, coloured by type.
         for node_id, item in list(getattr(self.scene, "node_items", {}).items()):
             node = getattr(item, "node", None)
-            colour = NODE_COLORS.get(getattr(node, "type", ""), "#95A5A6")
+            colour = NODE_COLORS.get(getattr(node, "type", ""), NODE_COLORS["System"])
             r = QRectF(item.scenePos().x() * scale + ox, item.scenePos().y() * scale + oy,
                        NODE_W * scale, NODE_H * scale)
             painter.fillRect(r, QColor(colour))
-        # Viewport rectangle (what the main view currently shows).
+        # Viewport rectangle (what the main view currently shows):
+        # a soft accent fill so it reads as a window, plus a crisp
+        # accent outline.
         try:
             vp = self.view.mapToScene(self.view.viewport().rect())
             vp_rect = vp.boundingRect()
             r = self.widget_rect_for_scene_rect(vp_rect)
-            painter.setPen(QPen(QColor("#7C5CFF"), 2))
+            fill = QColor(COLORS["accent"])
+            fill.setAlpha(30)
+            painter.fillRect(r, fill)
+            painter.setPen(QPen(QColor(COLORS["accent"]), 2))
             painter.drawRect(r)
         except Exception:
             pass
-        painter.setPen(QPen(QColor("#2E333B"), 1))
+        painter.setPen(QPen(QColor(COLORS["border"]), 1))
         painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
 
     # -- interaction ----------------------------------------------------------

@@ -37,7 +37,7 @@ from collections import defaultdict, deque
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (
-    QBrush, QColor, QFont, QFontMetricsF, QPainterPath, QPen,
+    QBrush, QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen,
 )
 from PySide6.QtWidgets import (
     QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem,
@@ -45,7 +45,8 @@ from PySide6.QtWidgets import (
     QGraphicsSimpleTextItem, QGraphicsView,
 )
 
-from .models import NODE_COLORS, Edge
+from .models import NODE_COLORS, Edge, RELATION_COLORS, STATUS_COLORS
+from .theme import COLORS, mix_color
 
 NODE_W, NODE_H = 220, 88
 PORT_R = 7
@@ -68,8 +69,8 @@ class PortItem(QGraphicsEllipseItem):
         super().__init__(NODE_W - PORT_R, NODE_H / 2 - PORT_R, PORT_R * 2, PORT_R * 2, node_item)
         self.node_item = node_item
         self.node_id = node_item.node_id
-        self.setBrush(QBrush(QColor("#7C5CFF")))
-        self.setPen(QPen(QColor("#E8EAED"), 1.5))
+        self.setBrush(QBrush(QColor(COLORS["accent"])))
+        self.setPen(QPen(QColor(COLORS["text"]), 1.5))
         self.setZValue(10)
         self.setFlag(QGraphicsItem.ItemIsSelectable, False)
 
@@ -78,7 +79,13 @@ class NodeItem(QGraphicsRectItem):
     """One node card. ALL child items are kept in self._texts / named
     attributes: PySide garbage-collects a QGraphicsItem wrapper with no
     Python reference, deleting the underlying C++ item, which used to
-    make every node render as an empty rectangle."""
+    make every node render as an empty rectangle.
+
+    Look (see theme.py): a rounded card in the node fill, a coloured
+    header strip and border in the type colour, a status-coloured dot,
+    and a soft accent glow + accent border when selected. Hovering
+    lightens the fill. The card is painted by paint(), not by the
+    inherited rect painter, so the corners can be rounded."""
 
     def __init__(self, node, scene):
         super().__init__(0, 0, NODE_W, NODE_H)
@@ -88,10 +95,12 @@ class NodeItem(QGraphicsRectItem):
         self.setFlag(QGraphicsItem.ItemIsMovable, True)
         self.setFlag(QGraphicsItem.ItemIsSelectable, True)
         self.setFlag(QGraphicsItem.ItemSendsGeometryChanges, True)
+        self.setAcceptHoverEvents(True)
         self.setPos(node.x, node.y)
         self.setZValue(2)
         self._pending_pos = QPointF(node.x, node.y)
         self._committed_pos = QPointF(node.x, node.y)
+        self._hovered = False
         self._texts: list = []  # every text/shape child, kept alive
         self._build()
         self.port = PortItem(self)
@@ -100,40 +109,88 @@ class NodeItem(QGraphicsRectItem):
     def port_scene_pos(self) -> QPointF:
         return self.scenePos() + QPointF(NODE_W, NODE_H / 2)
 
-    def _build(self):
+    def boundingRect(self) -> QRectF:
+        # A few px of margin: the selected glow stroke extends past
+        # the card edge and would otherwise be clipped.
+        return QRectF(-6, -6, NODE_W + 12, NODE_H + 12)
+
+    def _type_color(self) -> str:
         bad = self.node.id in self._scene.bad_ids
-        color = "#E74C3C" if bad else NODE_COLORS.get(self.node.type, "#95A5A6")
-        self.setBrush(QBrush(QColor("#23272E")))
-        self.setPen(QPen(QColor(color), 2))
-        # Coloured header strip (type colour) — the node's identity at a glance.
-        strip = QGraphicsRectItem(1, 1, NODE_W - 2, 6, self)
-        strip.setBrush(QBrush(QColor(color)))
-        strip.setPen(QPen(Qt.NoPen))
-        self._texts.append(strip)
-        # Status dot, top-right.
-        dot = QGraphicsEllipseItem(NODE_W - 22, 14, 9, 9, self)
-        dot.setBrush(QBrush(QColor("#27AE60" if self.node.status in ("Done", "Tested") else color)))
-        dot.setPen(QPen(Qt.NoPen))
+        return COLORS["error"] if bad else NODE_COLORS.get(self.node.type, NODE_COLORS["System"])
+
+    def paint(self, painter, option, widget=None):
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(0, 0, NODE_W, NODE_H)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 10, 10)
+        selected = self.isSelected()
+        if selected:
+            # Soft accent glow around the card.
+            glow = QColor(COLORS["accent"])
+            glow.setAlpha(70)
+            painter.setPen(QPen(glow, 7))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(path)
+        # Card fill — lighter while hovered.
+        fill = COLORS["node_hover"] if self._hovered else COLORS["node"]
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor(fill)))
+        painter.drawPath(path)
+        # Coloured header strip (type colour), clipped to the rounded
+        # top corners so it never pokes out of the card.
+        painter.save()
+        painter.setClipPath(path)
+        painter.fillRect(QRectF(0, 0, NODE_W, 7), QColor(self._type_color()))
+        painter.restore()
+        # Border: type colour, accent when selected.
+        border = QColor(COLORS["accent"]) if selected else QColor(self._type_color())
+        painter.setPen(QPen(border, 2.5 if selected else 2))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(path)
+
+    def hoverEnterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().hoverEnterEvent(event)
+
+    def hoverLeaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().hoverLeaveEvent(event)
+
+    def _build(self):
+        color = self._type_color()
+        # Status dot, top-right, in the status colour.
+        dot = QGraphicsEllipseItem(NODE_W - 24, 13, 10, 10, self)
+        dot.setBrush(QBrush(QColor(STATUS_COLORS.get(self.node.status, color))))
+        dot.setPen(QPen(QColor(COLORS["node"]), 1))
         self._texts.append(dot)
         # Title — elided so long names never overflow the card.
         title_font = QFont("Segoe UI", 12, QFont.Bold)
         title = QGraphicsSimpleTextItem(_elide(self.node.name, title_font, NODE_W - 40), self)
-        title.setBrush(QBrush(QColor("#E8EAED")))
+        title.setBrush(QBrush(QColor(COLORS["text"])))
         title.setFont(title_font)
         title.setPos(10, 12)
         self._texts.append(title)
-        # Type + status.
+        # Type (type colour, bold) + status (status colour) on one line.
+        type_font = QFont("Segoe UI", 9, QFont.Bold)
+        type_item = QGraphicsSimpleTextItem(self.node.type, self)
+        type_item.setBrush(QBrush(QColor(color)))
+        type_item.setFont(type_font)
+        type_item.setPos(10, 38)
+        self._texts.append(type_item)
+        type_w = QFontMetricsF(type_font).horizontalAdvance(self.node.type)
         sub_font = QFont("Segoe UI", 9)
-        sub = QGraphicsSimpleTextItem(f"{self.node.type}  •  {self.node.status}", self)
-        sub.setBrush(QBrush(QColor(color)))
-        sub.setFont(sub_font)
-        sub.setPos(10, 38)
-        self._texts.append(sub)
+        status_item = QGraphicsSimpleTextItem(f"•  {self.node.status}", self)
+        status_item.setBrush(QBrush(QColor(STATUS_COLORS.get(self.node.status, color))))
+        status_item.setFont(sub_font)
+        status_item.setPos(10 + type_w + 8, 38)
+        self._texts.append(status_item)
         # Path, elided.
         path_font = QFont("Segoe UI", 8)
         path = QGraphicsSimpleTextItem(
             _elide(self.node.path or "—", path_font, NODE_W - 20), self)
-        path.setBrush(QBrush(QColor("#9AA0A6")))
+        path.setBrush(QBrush(QColor(COLORS["muted"])))
         path.setFont(path_font)
         path.setPos(10, 60)
         self._texts.append(path)
@@ -142,7 +199,7 @@ class NodeItem(QGraphicsRectItem):
         """Small ▾ / ▸ badge, bottom-right, for branch nodes in Mind Map."""
         if self.collapse_badge is None:
             badge = QGraphicsSimpleTextItem("▸", self)
-            badge.setBrush(QBrush(QColor("#E8EAED")))
+            badge.setBrush(QBrush(QColor(COLORS["text"])))
             badge.setFont(QFont("Segoe UI", 11, QFont.Bold))
             badge.setPos(NODE_W - 22, NODE_H - 24)
             badge.setZValue(11)
@@ -155,29 +212,34 @@ class NodeItem(QGraphicsRectItem):
             self._pending_pos = QPointF(value.x(), value.y())
             self._scene.on_node_moved(self.node_id, value.x(), value.y())
         if change == QGraphicsItem.ItemSelectedHasChanged:
-            color = NODE_COLORS.get(self.node.type, "#95A5A6")
-            self.setPen(QPen(QColor("#E8EAED" if value else color), 3 if value else 2))
+            # The border/glow is painted by paint() — just repaint.
+            self.update()
         return super().itemChange(change, value)
 
 
 class EdgeItem(QGraphicsPathItem):
-    """A smooth cubic branch curve, with a pill label at its midpoint."""
+    """A smooth cubic branch curve, with a pill label at its midpoint.
+
+    The curve takes the relation's colour (see RELATION_COLORS) and
+    the label pill is a dark tint of the same colour, so each kind of
+    connection reads at a glance instead of every edge being violet."""
 
     def __init__(self, edge, from_item, to_item):
         super().__init__()
         self.edge = edge
         self.from_item = from_item
         self.to_item = to_item
-        self.setPen(QPen(QColor("#7C5CFF"), 1.75))
+        self._rel_color = RELATION_COLORS.get(edge.relation, COLORS["accent"])
+        self.setPen(QPen(QColor(self._rel_color), 2))
         self.setZValue(1)
         # Label + its background pill — both kept alive as attributes.
         self.label = QGraphicsSimpleTextItem(edge.relation)
-        self.label.setBrush(QBrush(QColor("#E8EAED")))
+        self.label.setBrush(QBrush(QColor(COLORS["text"])))
         self.label.setFont(QFont("Segoe UI", 9))
         self.label.setZValue(2)
         self.label_bg = QGraphicsRectItem()
-        self.label_bg.setBrush(QBrush(QColor("#2E333B")))
-        self.label_bg.setPen(QPen(QColor("#7C5CFF"), 1))
+        self.label_bg.setBrush(QBrush(QColor(mix_color(self._rel_color, COLORS["panel"], 0.28))))
+        self.label_bg.setPen(QPen(QColor(self._rel_color), 1))
         self.label_bg.setZValue(1)
 
     def update_pos(self):
@@ -237,6 +299,26 @@ class GraphScene(QGraphicsScene):
         self._move_commit_timer.setSingleShot(True)
         self._move_commit_timer.setInterval(200)
         self._move_commit_timer.timeout.connect(self.commit_pending_moves)
+
+    def drawBackground(self, painter, rect):
+        # Dark canvas + a subtle dot grid (Figma/Obsidian style): the
+        # dots give the empty canvas texture and make panning readable
+        # without adding any visual noise at fit zoom.
+        super().drawBackground(painter, rect)
+        painter.fillRect(rect, QColor(COLORS["canvas"]))
+        step = 28.0
+        x0 = math.floor(rect.left() / step) * step
+        y0 = math.floor(rect.top() / step) * step
+        dots = []
+        x = x0
+        while x <= rect.right():
+            y = y0
+            while y <= rect.bottom():
+                dots.append(QPointF(x, y))
+                y += step
+            x += step
+        painter.setPen(QPen(QColor(255, 255, 255, 14)))
+        painter.drawPoints(dots)
 
     # -- content bounds ------------------------------------------------------
     def content_rect(self) -> QRectF:
@@ -561,7 +643,7 @@ class GraphScene(QGraphicsScene):
         self.drag_connect_from = node_id
         start = src.port_scene_pos()
         line = QGraphicsLineItem(start.x(), start.y(), scene_pos.x(), scene_pos.y())
-        line.setPen(QPen(QColor("#7C5CFF"), 2, Qt.DashLine))
+        line.setPen(QPen(QColor(COLORS["accent"]), 2, Qt.DashLine))
         line.setZValue(5)
         self.addItem(line)
         self._drag_temp_line = line

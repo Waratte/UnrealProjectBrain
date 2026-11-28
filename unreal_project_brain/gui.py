@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QDropEvent, QKeySequence
+from PySide6.QtGui import QAction, QBrush, QColor, QDropEvent, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDockWidget, QFileDialog, QGraphicsView,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
@@ -39,8 +39,8 @@ from .db import ProjectDB, seed_mainmenu, validate_db_file
 from .icon import get_app_icon
 from .logging_setup import get_logger
 from .minimap import MinimapWidget
-from .models import NODE_COLORS, NODE_TYPES, RELATIONS, STATUSES, Edge, Node, now_iso
-from .theme import apply_theme
+from .models import NODE_COLORS, NODE_TYPES, RELATIONS, STATUSES, STATUS_COLORS, Edge, Node, now_iso
+from .theme import COLORS, apply_theme
 
 logger = get_logger("gui")
 
@@ -433,7 +433,12 @@ class MainWindow(QMainWindow):
         self.board_lists: dict[str, BoardList] = {}
         for status in STATUSES:
             col = QVBoxLayout()
-            col.addWidget(QLabel(f"<b>{status}</b>"))
+            # Column header: a dot in the status colour + the name, so
+            # each workflow state reads at a glance (same palette as
+            # the node status dots on the canvas).
+            col.addWidget(QLabel(
+                f"<span style='color:{STATUS_COLORS.get(status, COLORS['secondary'])}'>●</span> "
+                f"<b>{status}</b>"))
             lst = BoardList(status, self._on_card_moved)
             lst.itemClicked.connect(lambda it: self.select_node(it.data(Qt.UserRole)))
             col.addWidget(lst)
@@ -512,10 +517,14 @@ class MainWindow(QMainWindow):
                          ("Tags (comma separated)", self.f_tags),
                          ("Purpose", self.f_purpose), ("Notes", self.f_notes),
                          ("Extra (JSON)", self.f_extra)):
-            l.addWidget(QLabel(label))
+            section_label = QLabel(label)
+            section_label.setObjectName("section")
+            l.addWidget(section_label)
             l.addWidget(w)
         self.connect_target = QComboBox()
-        l.addWidget(QLabel("Connect to"))
+        connect_label = QLabel("Connect to")
+        connect_label.setObjectName("section")
+        l.addWidget(connect_label)
         l.addWidget(self.connect_target)
         self.connect_rel = QComboBox()
         self.connect_rel.addItems(RELATIONS)
@@ -530,10 +539,14 @@ class MainWindow(QMainWindow):
         # M5: inspector autosaves (debounced, see _schedule_inspector_save),
         # so this button is just "save right now".
         save_btn = QPushButton("Save now")
+        save_btn.setObjectName("primary")
+        self.save_btn = save_btn
         save_btn.setToolTip("Changes autosave as you type (500 ms after you stop typing).")
         save_btn.clicked.connect(self._save_inspector)
         l.addWidget(save_btn)
         del_btn = QPushButton("Delete node")
+        del_btn.setObjectName("danger")
+        self.del_btn = del_btn
         del_btn.clicked.connect(self._delete_selected)
         l.addWidget(del_btn)
         l.addStretch(1)
@@ -944,6 +957,10 @@ class MainWindow(QMainWindow):
                     item.setText(0, f"{key}  ({val['__type__']})")
                     # Full name as tooltip — the 280 px dock elides long names.
                     item.setToolTip(0, f"{val['__node__']} ({val['__type__']})")
+                    # Node rows take their type colour — the folder tree
+                    # reads like the canvas (same palette, same meaning).
+                    item.setForeground(0, QBrush(QColor(
+                        NODE_COLORS.get(val["__type__"], COLORS["text"]))))
                     # Store the node id — never parse the label back.
                     node = self.db.get_node_by_name(val["__node__"])
                     if node:
@@ -960,10 +977,12 @@ class MainWindow(QMainWindow):
             for n in self.db.list_nodes():
                 if n.status != status:
                     continue
-                colour = NODE_COLORS.get(n.type, "#95A5A6")
                 item = QListWidgetItem(f"[{n.type}] {n.name}\n{n.path}")
                 item.setData(Qt.UserRole, n.id)
-                item.setBackground(Qt.GlobalColor.transparent)
+                # Cards sit on the raised panel surface instead of
+                # blending into the column background.
+                item.setBackground(QBrush(QColor(COLORS["panel2"])))
+                item.setForeground(QBrush(QColor(COLORS["text"])))
                 lst.addItem(item)
 
     def _refresh_validation(self):
@@ -971,16 +990,26 @@ class MainWindow(QMainWindow):
         v = self.db.validate()
         total = sum(len(x) for x in v.values())
         if total == 0:
-            self.validation_list.addItem("✓ No problems — graph is clean.")
+            ok_item = QListWidgetItem("✓ No problems — graph is clean.")
+            ok_item.setForeground(QBrush(QColor(COLORS["ok"])))
+            self.validation_list.addItem(ok_item)
             return
         for n in v["orphan_nodes"]:
-            self.validation_list.addItem(f"Orphan: {n['name']} ({n['type']}) — no connections")
+            it = QListWidgetItem(f"Orphan: {n['name']} ({n['type']}) — no connections")
+            it.setForeground(QBrush(QColor(COLORS["warn"])))
+            self.validation_list.addItem(it)
         for name in v["duplicate_names"]:
-            self.validation_list.addItem(f"Duplicate name: {name}")
+            it = QListWidgetItem(f"Duplicate name: {name}")
+            it.setForeground(QBrush(QColor(COLORS["warn"])))
+            self.validation_list.addItem(it)
         for e in v["broken_edges"]:
-            self.validation_list.addItem(f"Broken edge: {e['id']}")
+            it = QListWidgetItem(f"Broken edge: {e['id']}")
+            it.setForeground(QBrush(QColor(COLORS["error"])))
+            self.validation_list.addItem(it)
         for n in v["invalid_paths"]:
-            self.validation_list.addItem(f"Invalid path: {n['name']} → {n['path']}")
+            it = QListWidgetItem(f"Invalid path: {n['name']} → {n['path']}")
+            it.setForeground(QBrush(QColor(COLORS["error"])))
+            self.validation_list.addItem(it)
 
     def _refresh_connect_targets(self):
         cur = self.connect_target.currentData()

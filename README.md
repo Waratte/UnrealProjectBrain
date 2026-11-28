@@ -268,6 +268,37 @@ moves, Tab child, Enter edit, Delete, Esc, Ctrl+wheel, +/-/0,
 Space+drag, middle-drag, zoom-to-selection, minimap click, tree
 double-click, search cycling).
 
+## Look and feel
+
+Dark theme, but rich — XMind / Obsidian / Linear style. All colours
+live in one place: `unreal_project_brain/theme.py` (chrome palette
+and the stylesheet) and the `NODE_COLORS` / `RELATION_COLORS` /
+`STATUS_COLORS` dicts in `unreal_project_brain/models.py`. Nothing
+else in the app hard-codes a hex colour.
+
+- **Node types** — each type has its own hue: Game violet, Map sky
+  blue, Blueprint orchid, Widget rose, GameMode amber, Character
+  emerald, System steel blue-grey, Idea lime. The colour shows as
+  the card border, the header strip, the type word on the card, and
+  the row in the Project tree.
+- **Statuses** — Idea soft violet, To Build sky blue, In Progress
+  amber, Done emerald, Tested bright cyan. Shown as the status dot
+  on the card, the status word on the card, and the dot in the Board
+  column headers.
+- **Relations** — Uses violet, Opens sky blue, Spawns emerald, Owns
+  amber, Depends On rose. Each edge is drawn in its relation's
+  colour, with a label pill tinted the same way.
+- **Chrome** — panels sit on a slightly raised surface with hairline
+  borders; inputs and buttons have 8 px rounded corners and a violet
+  focus ring; the active view button is filled deep violet; the
+  Inspector's Save button is the primary action and Delete is
+  red-outlined; scrollbars are rounded and brighten on hover; the
+  canvas has a subtle dot grid. Selected nodes get an accent border
+  with a soft glow, and hovering a node lightens its card.
+- Every palette colour is bright enough to read on its dark surface
+  (WCAG-AA, checked by `tests/test_theme.py`); white text only ever
+  sits on the deep `accent_fill`, never on the bright accent.
+
 ## Security fixes in v2
 
 See `tests/test_security_fixes.py` — every fix below has a regression test.
@@ -426,6 +457,10 @@ QT_QPA_PLATFORM=offscreen python -m pytest tests/test_pan.py -v
 # deferred until release, drag commits do not trigger the watcher
 # (needs PySide6, offscreen):
 QT_QPA_PLATFORM=offscreen python -m pytest tests/test_drag_jump.py -v
+# Look and feel — palette valid + distinct + readable (WCAG contrast),
+# stylesheet built from the palette, canvas items use the palette
+# (needs PySide6, offscreen):
+QT_QPA_PLATFORM=offscreen python -m pytest tests/test_theme.py -v
 # Drag-to-connect + minimap (needs PySide6, offscreen):
 QT_QPA_PLATFORM=offscreen python tests/test_canvas_features.py
 # XMind layout + UI/UX regressions (needs PySide6, offscreen):
@@ -487,6 +522,7 @@ Produces `dist\UnrealProjectBrain.exe` (GUI, windowed) and
 | `tests/test_free_drag.py` | Free 2D node dragging tests (offscreen) |
 | `tests/test_pan.py` | Free 2D canvas panning tests (offscreen) |
 | `tests/test_drag_jump.py` | No node jumps while dragging tests (offscreen) |
+| `tests/test_theme.py` | Look-and-feel / palette tests (offscreen) |
 | `tests/test_canvas_features.py` | Drag-to-connect + minimap tests (offscreen) |
 | `tests/test_xmind_layout.py` | XMind layout + UI/UX regressions (offscreen) |
 | `tests/test_http_live.py` | Live HTTP/SSE test (real server subprocess + real client) |

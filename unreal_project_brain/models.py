@@ -16,16 +16,37 @@ NODE_TYPES = ["Game", "Map", "Blueprint", "Widget", "GameMode", "Character", "Sy
 STATUSES = ["Idea", "To Build", "In Progress", "Done", "Tested"]
 RELATIONS = ["Uses", "Opens", "Spawns", "Owns", "Depends On"]
 
-# Node colour by type (dark-theme palette, also used by the GUI canvas).
+# Node colour by type (dark-theme palette, also used by the GUI canvas
+# and the minimap). Each hue is distinct and bright enough to read on
+# the dark card (#22262E, WCAG-AA, see tests/test_theme.py).
 NODE_COLORS = {
-    "Game": "#7C5CFF",
-    "Map": "#4A90E2",
-    "Blueprint": "#9B59B6",
-    "Widget": "#E91E63",
-    "GameMode": "#F39C12",
-    "Character": "#27AE60",
-    "System": "#95A5A6",
-    "Idea": "#F1C40F",
+    "Game": "#9B8CFF",       # violet — the root, matches the accent
+    "Map": "#6FB0F2",        # sky blue
+    "Blueprint": "#CD85FF",  # orchid
+    "Widget": "#FF7AA8",     # rose
+    "GameMode": "#FFB454",   # amber
+    "Character": "#4BD6A0",  # emerald
+    "System": "#93A9C4",     # steel blue-grey (was flat grey #95A5A6)
+    "Idea": "#A8E063",       # lime — warm yellow was too close to GameMode amber
+}
+
+# Edge colour by relation — edges are no longer all violet.
+RELATION_COLORS = {
+    "Uses": "#8B7CFF",       # violet
+    "Opens": "#6FB0F2",      # sky blue
+    "Spawns": "#4BD6A0",     # emerald
+    "Owns": "#FFB454",       # amber
+    "Depends On": "#FF7AA8",  # rose
+}
+
+# Status colour — one hue per workflow state, used for the node status
+# dot, the Board column headers and the Inspector status display.
+STATUS_COLORS = {
+    "Idea": "#C9A7FF",       # soft violet
+    "To Build": "#6FB0F2",   # sky blue
+    "In Progress": "#FFB454",  # amber
+    "Done": "#4BD6A0",       # emerald
+    "Tested": "#00C2D1",     # bright cyan — teal was too close to Done emerald
 }
 
 
